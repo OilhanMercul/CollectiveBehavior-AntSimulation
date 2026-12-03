@@ -45,13 +45,13 @@ float distanceConstraintIntensity = timestep;
 //Maximum absolute velocity of a particle
 const double cRange = 10/timestep;
 //Floor friction values
-float floorFriction[] = {0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8};
+float floorFriction[] = {0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.0};
 //How much influence does P1 have compared to P2
 float distanceConstraintBalance = 0.5f;
 //Default number of particles
 int numParts = 5500;
 //Number of particles by scene
-int sceneMaxParticles[] = {8500, 8500, 8500, 8500, 8500, 8500, 8500};
+int sceneMaxParticles[] = {8500, 8500, 8500, 8500, 8500, 8500, 8500, 1000};
 //Solver iterations - usually 4
 const int solverIter = 4;
 
@@ -63,6 +63,10 @@ float Y_MIN = 0.0f;
 float Y_MAX = 2380.0f;
 float Z_MIN = -1000;
 float Z_MAX = 1000;
+
+//Open Arena (scene 7) constants: 1 cm = 60 simulator units, 1 mm = 6 units
+const float OPEN_ARENA_RADIUS = 3000.0f; // 1 m diameter (50 cm radius)
+const float OPEN_ARENA_NEST_RADIUS = 120.0f; // 2 cm nest entrance radius
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -1376,7 +1380,16 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
     restDistance.clear();
 
     //Maintain default boundaries where needed
-    if(sceneNum != 4 && sceneNum != 1){
+    if(sceneNum == 7){
+        // 1 m x 1 m circular arena centered at (0, 0) in XZ
+        X_MIN = -OPEN_ARENA_RADIUS;
+        X_MAX = OPEN_ARENA_RADIUS;
+        Y_MIN = 0.0f;
+        Y_MAX = 1000.0f;
+        Z_MIN = -OPEN_ARENA_RADIUS;
+        Z_MAX = OPEN_ARENA_RADIUS;
+    }
+    else if(sceneNum != 4 && sceneNum != 1){
         X_MIN = 0.0f;
         X_MAX = 2000.0f;
         Y_MIN = 0.0f;
@@ -1534,10 +1547,21 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
             }
         }
     }
+    //Open Arena (scene 7) - initial test spawn near the central nest
+    if(sceneNum == 7){
+        int initialTestAnts = 50;
+        for(int i = 0; i < initialTestAnts; i++){
+            float angle = randRange(0, 360) * PI / 180.0f;
+            float dist = randRange(0, (int)OPEN_ARENA_NEST_RADIUS);
+            float px = cos(angle) * dist;
+            float pz = sin(angle) * dist;
+            particles.push_back(new Particle(px, RADIUS, pz, RADIUS, true, 1, sceneNum));
+        }
+    }
 
     
     //Record the transform matrix of the particles for rendering
-    for(int i = 0; i < numParts; i++){
+    for(int i = 0; i < particles.size(); i++){
         transforms[i] = MatrixTranslate((particles[i]->pos.x)*GLOBAL_RENDER_SCALE - (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE/2.0f, (-particles[i]->pos.y)*GLOBAL_RENDER_SCALE + Y_MAX*GLOBAL_RENDER_SCALE, (particles[i]->pos.z)*GLOBAL_RENDER_SCALE - (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE/2.0f);
             
     }
@@ -1788,7 +1812,7 @@ int main(void){
     
     //Scene management
     int currentScene = 0;
-    vector<string> sceneNames = {"Funnel", "Bracket", "Plate", "Dispersal", "Coin Drop", "Ant Tower", "Crushed Ants"};
+    vector<string> sceneNames = {"Funnel", "Bracket", "Plate", "Dispersal", "Coin Drop", "Ant Tower", "Crushed Ants", "Open Arena"};
 
     vector<Particle*> particles;
     
@@ -2153,7 +2177,9 @@ int main(void){
         BeginMode3D(camera);
             DrawGrid(100, 1.0f);
             //Draw particles as spheres
-            DrawMeshInstanced(sphere, defaultMat, transforms, particles.size()-1);
+            if(particles.size() > 0){
+                DrawMeshInstanced(sphere, defaultMat, transforms, particles.size());
+            }
 
             
             //Visualize adhesion bonds
@@ -2182,7 +2208,13 @@ int main(void){
             }
 
             //Environment boundaries
-            DrawCubeWires({(X_MAX+X_MIN)*GLOBAL_RENDER_SCALE / 2.0f, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE/2.0f, (Z_MAX+Z_MIN)/2.0f*GLOBAL_RENDER_SCALE}, (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE, (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE, BLACK);
+            if(currentScene == 7){
+                DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, BLACK);
+                DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_NEST_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, RED);
+            }
+            else {
+                DrawCubeWires({(X_MAX+X_MIN)*GLOBAL_RENDER_SCALE / 2.0f, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE/2.0f, (Z_MAX+Z_MIN)/2.0f*GLOBAL_RENDER_SCALE}, (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE, (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE, BLACK);
+            }
             
             //Draw either cursor or coin
             if(currentScene != 2 && currentScene != 4)
@@ -2264,10 +2296,12 @@ int main(void){
         Other info on spatial hashing:
         https://github.com/matthias-research/pages/blob/master/tenMinutePhysics/11-hashing.pdf
         */
-        qsort((void*) keyTable, numParts, sizeof(SpatialKey), compareKeys);
+        if(particles.size() > 0){
+            qsort((void*) keyTable, particles.size(), sizeof(SpatialKey), compareKeys);
+        }
 
         //Mark the starting index of each bucket
-        for(int i = 0; i < numParts; i++){
+        for(int i = 0; i < particles.size(); i++){
             int currentBucket = keyTable[i].bucket;
             if(startingIndexTable[currentBucket] > i || startingIndexTable[currentBucket] == -1){
                 startingIndexTable[currentBucket] = i;
@@ -2319,7 +2353,7 @@ int main(void){
 
             start = std::chrono::high_resolution_clock::now();
             //Dist constraints / Adhesive bonds
-            resolveDistanceConstraints(particles, numParts, restDistance, distanceConstraintBalance, distanceConstraintIntensity);
+            resolveDistanceConstraints(particles, particles.size(), restDistance, distanceConstraintBalance, distanceConstraintIntensity);
         
             end = std::chrono::high_resolution_clock::now();
             elapsed = end - start;
