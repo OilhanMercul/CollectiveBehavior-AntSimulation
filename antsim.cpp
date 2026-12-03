@@ -345,8 +345,15 @@ class Particle {
                     }
                 }
             }
+            //Open Arena (scene 7) constant-speed locomotion along heading
+            if(sceneNum == 7){
+                float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
+                float rad = forwardAngle * PI / 180.0f;
+                Vector3 forward = {cos(rad) * speed, 0.0f, sin(rad) * speed};
+                vel = {forward.x, vel.y - invmass*gravity*timestep, forward.z};
+            }
             //Dispersal + bracket scene ground behavior random movement
-            if(activateRandomMovement && (activateFloorFriction || (onSurface && sceneNum != 1)) && sceneNum != 7){
+            else if(activateRandomMovement && (activateFloorFriction || (onSurface && sceneNum != 1)) && sceneNum != 7){
                 
                 if(rand() % 5 == 0){
                     if(GetRandomValue(0, 1) == 0){
@@ -622,6 +629,35 @@ class Particle {
         //Make sure particle stays within walls
         //Adhesive bonds may also be activated if wall/floor collisions are detected
         void keepInWalls(){
+            //Open Arena (scene 7): keep on floor + tangent alignment on circular border
+            if(sceneNum == 7){
+                if(pos.y - r / 2 < Y_MIN){
+                    pos.y = Y_MIN + r / 2;
+                }
+
+                float effectiveRadius = OPEN_ARENA_RADIUS - r;
+                float distXZ = sqrt(pos.x * pos.x + pos.z * pos.z);
+                if(distXZ > effectiveRadius && distXZ > 0.0001f){
+                    float nx = pos.x / distXZ;
+                    float nz = pos.z / distXZ;
+                    pos.x = nx * effectiveRadius;
+                    pos.z = nz * effectiveRadius;
+
+                    //Align heading tangentially to the circular border (smallest angle change)
+                    float rad = forwardAngle * PI / 180.0f;
+                    float ux = cos(rad);
+                    float uz = sin(rad);
+                    if(ux * nx + uz * nz > 0.0f){
+                        //Two unit tangents: (-nz, nx) and (nz, -nx)
+                        float dot1 = ux * (-nz) + uz * nx;
+                        float tx = (dot1 >= 0.0f) ? -nz : nz;
+                        float tz = (dot1 >= 0.0f) ? nx : -nx;
+                        forwardAngle = atan2(tz, tx) * 180.0f / PI;
+                    }
+                }
+                return;
+            }
+
             if(pos.y + r / 2 > Y_MAX){
                 pos.y += (Y_MAX - r/2 - pos.y);
                 activateFriction = true;
