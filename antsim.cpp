@@ -70,10 +70,12 @@ const float OPEN_ARENA_RADIUS = 3000.0f; // 1 m diameter (50 cm radius)
 const float OPEN_ARENA_NEST_RADIUS = 120.0f; // 2 cm nest entrance radius
 const int OPEN_ARENA_COLONY_SIZE = 1000;
 const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
+const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
 
 int openArenaSeed = 42;
 std::mt19937 openArenaRng(openArenaSeed);
 int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+int openArenaReturnedAnts = 0;
 int openArenaStepCount = 0;
 
 //Bracket Scenario Variables
@@ -294,6 +296,7 @@ class Particle {
 
         //Used for random movement
         float forwardAngle = 0.0f;
+        bool backToNest = false;
 
         //Used for erasing distance constraints after a certain number of frames (dispersal scenario)
         float timeToSeverBonds;
@@ -355,6 +358,13 @@ class Particle {
             }
             //Open Arena (scene 7) constant-speed locomotion along heading
             if(sceneNum == 7){
+                //If labeled back-to-nest and within 2 cm of center, head directly toward nest entrance
+                if(backToNest){
+                    float distToNestSq = pos.x * pos.x + pos.z * pos.z;
+                    if(distToNestSq <= OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS && distToNestSq > 0.0001f){
+                        forwardAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
+                    }
+                }
                 float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
                 float rad = forwardAngle * PI / 180.0f;
                 Vector3 forward = {cos(rad) * speed, 0.0f, sin(rad) * speed};
@@ -1595,6 +1605,7 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
     if(sceneNum == 7){
         openArenaRng.seed(openArenaSeed);
         openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+        openArenaReturnedAnts = 0;
         openArenaStepCount = 0;
     }
 
@@ -2117,6 +2128,12 @@ int main(void){
                         transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
                     }
                 }
+
+                for(int i = 0; i < (int)particles.size(); i++){
+                    if(!particles[i]->backToNest && u01(openArenaRng) < OPEN_ARENA_RETURN_RATE_PER_01S){
+                        particles[i]->backToNest = true;
+                    }
+                }
             }
             openArenaStepCount++;
         }
@@ -2636,6 +2653,23 @@ int main(void){
             benchmark_total[benchmark_total.size() - 1] += elapsed.count();
         }
 
+        //Open Arena (scene 7): remove ants that reached the nest center after being labeled backToNest
+        if(currentScene == 7){
+            float nestReturnCaptureRadiusSq = (2.0f * RADIUS) * (2.0f * RADIUS);
+            for(int i = (int)particles.size() - 1; i >= 0; i--){
+                if(particles[i]->backToNest){
+                    float distSq = particles[i]->pos.x * particles[i]->pos.x + particles[i]->pos.z * particles[i]->pos.z;
+                    if(distSq <= nestReturnCaptureRadiusSq){
+                        delete particles[i];
+                        particles[i] = particles.back();
+                        particles.pop_back();
+                        transforms[i] = transforms[particles.size()];
+                        openArenaReturnedAnts++;
+                    }
+                }
+            }
+        }
+
         //Recording frame data
         if(isRecording){
             if(currentFrame < FRAME_DATA_LIMIT){
@@ -2671,7 +2705,7 @@ int main(void){
 		DrawFPS(10, 20);
         DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
         if(currentScene == 7){
-            DrawText(TextFormat("In Arena: %d | In Nest: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
+            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
         }
         else {
             DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
