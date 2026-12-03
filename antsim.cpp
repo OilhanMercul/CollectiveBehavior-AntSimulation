@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <chrono>
+#include <random>
 #define RLIGHTS_IMPLEMENTATION
 #include "rlights.h"
 
@@ -67,6 +68,13 @@ float Z_MAX = 1000;
 //Open Arena (scene 7) constants: 1 cm = 60 simulator units, 1 mm = 6 units
 const float OPEN_ARENA_RADIUS = 3000.0f; // 1 m diameter (50 cm radius)
 const float OPEN_ARENA_NEST_RADIUS = 120.0f; // 2 cm nest entrance radius
+const int OPEN_ARENA_COLONY_SIZE = 1000;
+const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
+
+int openArenaSeed = 42;
+std::mt19937 openArenaRng(openArenaSeed);
+int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+int openArenaStepCount = 0;
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -1583,16 +1591,11 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
             }
         }
     }
-    //Open Arena (scene 7) - initial test spawn near the central nest
+    //Open Arena (scene 7) - all 1,000 ants start inside the nest and enter progressively
     if(sceneNum == 7){
-        int initialTestAnts = 50;
-        for(int i = 0; i < initialTestAnts; i++){
-            float angle = randRange(0, 360) * PI / 180.0f;
-            float dist = randRange(0, (int)OPEN_ARENA_NEST_RADIUS);
-            float px = cos(angle) * dist;
-            float pz = sin(angle) * dist;
-            particles.push_back(new Particle(px, RADIUS, pz, RADIUS, true, 1, sceneNum));
-        }
+        openArenaRng.seed(openArenaSeed);
+        openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+        openArenaStepCount = 0;
     }
 
     
@@ -2091,6 +2094,31 @@ int main(void){
             for(int i = 0; i < decisionRegionCount; i++){
                 cout << "Gap " << i << ": " << holeCounts[i] << "\n";
             }
+        }
+
+        //Open Arena (scene 7): colony entry from nest every 0.1 s (10 steps)
+        if(currentScene == 7){
+            if(openArenaStepCount % 10 == 0){
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
+                std::uniform_real_distribution<float> uSpawnRadius(0.0f, 20.0f);
+
+                int waitingInNest = openArenaAntsInNest;
+                for(int i = 0; i < waitingInNest; i++){
+                    if(u01(openArenaRng) < OPEN_ARENA_ENTRY_PROB_PER_01S){
+                        openArenaAntsInNest--;
+                        float spawnAngle = uAngle(openArenaRng) * PI / 180.0f;
+                        float spawnR = uSpawnRadius(openArenaRng);
+                        Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
+                        p->forwardAngle = uAngle(openArenaRng);
+                        p->severedBonds = true;
+                        p->activateRandomMovement = true;
+                        particles.push_back(p);
+                        transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
+                    }
+                }
+            }
+            openArenaStepCount++;
         }
 
         //Scene 2 - particles pour in over time instead of spawning instantly
@@ -2611,8 +2639,11 @@ int main(void){
         //Recording frame data
         if(isRecording){
             if(currentFrame < FRAME_DATA_LIMIT){
-                if(currentScene != 1){
-                writeFrameToFile("frames.txt", particles, numParts);
+                if(currentScene == 7){
+                    writeFrameToFile("frames.txt", particles, particles.size());
+                }
+                else if(currentScene != 1){
+                    writeFrameToFile("frames.txt", particles, numParts);
                 }
                 else {
                     writeFrameToFile("frames.txt", particles, testFmarker);
@@ -2639,8 +2670,13 @@ int main(void){
 		//Directions/Information Text
 		DrawFPS(10, 20);
         DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
-        DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
-        DrawText(TextFormat("Scene: %s", sceneNames[currentScene].c_str()), screenWidth/2.0f - 100, 30, 20, DARKGREEN);
+        if(currentScene == 7){
+            DrawText(TextFormat("In Arena: %d | In Nest: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
+        }
+        else {
+            DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
+        }
+         DrawText(TextFormat("Scene: %s", sceneNames[currentScene].c_str()), screenWidth/2.0f - 100, 30, 20, DARKGREEN);
         if(!viewerMode){
             DrawText("Controlling: 3D CURSOR\nWASD + QE to move, 1-3 to change size\n\nSHIFT to switch to CAMERA", 10, 100, 20, DARKGREEN);
         }
