@@ -75,14 +75,15 @@ const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
 //Pheromone field & steering parameters (PDF Section 2.2, 2.3 & Table 1)
 const float PHEROMONE_CELL_SIZE = 6.0f;         // 1 mm cell = 6 simulator units
 const int PHEROMONE_GRID_RES = 1000;            // 1 m diameter -> 1000 x 1000 cells
-const float PHEROMONE_DEPOSITION_RATE = 1.0f;      // q_explore = 1 unit/s per 1 mm cell
+const float PHEROMONE_DEPOSITION_RATE = 0.25f;     // q_explore = 0.25 unit/s per 1 mm cell (subtle exploration trace)
 const float PHEROMONE_FOOD_DEPOSITION_RATE = 10.0f; // q_food = 10 units/s when carrying food back to nest
 const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;     // t_{1/2} = 30 min (optional)
 const float PHEROMONE_TURN_INTERVAL = 0.4f;     // tau = 0.4 s
-const float PHEROMONE_TURN_GAIN = 30.8f;        // A = 30.8 deg (Eq. 3)
-const float PHEROMONE_SIGMA1 = 50.0f;           // sigma_1 = 50 pheromone units
-const float PHEROMONE_SIGMA2 = 15.0f;           // sigma_2 = 15 deg
-const float PHEROMONE_SENSE_RADIUS = 120.0f;    // rho = 2 cm = 120 simulator units
+const float PHEROMONE_TURN_GAIN = 30.8f;        // A_0 = 30.80 deg (Perna et al. fit)
+const float PHEROMONE_T0 = 2.0f;                // detection threshold separating trails from faint background
+const float PHEROMONE_SIGMA2_EXPLORE = 35.0f;   // 35 deg spread on unmarked ground (Perna et al.)
+const float PHEROMONE_SIGMA2_TRAIL = 12.0f;     // 12 deg low jitter once locked on a trail
+const float PHEROMONE_SENSE_RADIUS = 72.0f;     // rho = 1.2 cm = 72 simulator units (Perna et al. Fig. 4 ~1 cm)
 
 //2D pheromone grid on the arena floor (no spatial diffusion, per PDF Section 2.3)
 struct PheromoneGrid {
@@ -117,7 +118,7 @@ struct PheromoneGrid {
         return cells[gz * width + gx];
     }
 
-    //Sense pheromone in two 45 deg sectors centered at +-45 deg of heading, radius rho = 2 cm (PDF Section 2.3)
+    //Sense pheromone in two contiguous 90 deg front sectors (no central blind spot), radius rho = 1.2 cm
     void sense(float x, float z, float forwardAngleDeg, float &leftSum, float &rightSum) const {
         leftSum = 0.0f;
         rightSum = 0.0f;
@@ -130,8 +131,6 @@ struct PheromoneGrid {
         const float uz = sinf(rad);
         const float radius = PHEROMONE_SENSE_RADIUS;
         const float radiusSq = radius * radius;
-        const float tanMin = 0.41421356f; // tan(22.5 deg)
-        const float tanMax = 2.41421356f; // tan(67.5 deg)
 
         const int minGx = std::max(0, (int)floor((x - radius - originX) / cellSize));
         const int maxGx = std::min(width - 1, (int)floor((x + radius - originX) / cellSize));
@@ -153,14 +152,11 @@ struct PheromoneGrid {
                     continue;
                 }
                 const float leftComp = uz * dx - ux * dz;
-                const float absLeft = fabsf(leftComp);
-                if (absLeft >= proj * tanMin && absLeft <= proj * tanMax) {
-                    const float c = cells[gz * width + gx];
-                    if (leftComp > 0.0f) {
-                        leftSum += c;
-                    } else {
-                        rightSum += c;
-                    }
+                const float c = cells[gz * width + gx];
+                if (leftComp > 0.0f) {
+                    leftSum += c;
+                } else if (leftComp < 0.0f) {
+                    rightSum += c;
                 }
             }
         }
@@ -196,8 +192,8 @@ struct PheromoneGrid {
             if (c <= 1e-6f) {
                 pixels[i] = Color{0, 0, 0, 0};
             } else {
-                float intensity = c / (c + 0.5f);
-                unsigned char alpha = (unsigned char)(35.0f + 195.0f * intensity);
+                float intensity = c / (c + 0.4f);
+                unsigned char alpha = (unsigned char)(215.0f * intensity);
                 pixels[i] = Color{0, 140, 220, alpha};
             }
         }
@@ -548,31 +544,21 @@ class Particle {
                         headingToNestEntrance = true;
                     }
                 }
-                //Every tau = 0.4 s, sense L_i, R_i and rotate heading by alpha_i (Eq. 3)
+                //Every tau = 0.4 s, sense L_i, R_i and rotate heading with adaptive trail noise
                 if(!headingToNestEntrance && openArenaTurnStep && pos.y <= r + 1.0f){
                     float leftPher = 0.0f;
                     float rightPher = 0.0f;
                     openArenaPheromones.sense(pos.x, pos.z, forwardAngle, leftPher, rightPher);
                     float totalPher = leftPher + rightPher;
-                    if(totalPher > 0.0f){
-                        std::normal_distribution<float> eps1Dist(0.0f, PHEROMONE_SIGMA1);
-                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
-                        float eps1 = eps1Dist(openArenaRng);
-                        float eps2 = eps2Dist(openArenaRng);
-                        float alphaDeg = PHEROMONE_TURN_GAIN * ((leftPher - rightPher + eps1) / totalPher) + eps2;
-                        forwardAngle -= alphaDeg; // positive alphaDeg = turn to the left in XZ plane
-                        if(carryingFood){
-                            // Homing pull toward nest on food return so scouts reinforce nest-to-food trails
-                            forwardAngle += 0.5f * wrapAngleDeg(nestAngle - forwardAngle);
-                        }
-                    }
-                    else if(carryingFood){
-                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
-                        forwardAngle = nestAngle + eps2Dist(openArenaRng);
-                    }
-                    else {
-                        std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
-                        forwardAngle = uAngle(openArenaRng);
+                    float trailLock = totalPher / (totalPher + PHEROMONE_T0);
+                    float sigma = PHEROMONE_SIGMA2_EXPLORE + (PHEROMONE_SIGMA2_TRAIL - PHEROMONE_SIGMA2_EXPLORE) * trailLock;
+                    std::normal_distribution<float> eps2Dist(0.0f, sigma);
+                    float eps2 = eps2Dist(openArenaRng);
+                    float alphaDeg = PHEROMONE_TURN_GAIN * ((leftPher - rightPher) / (totalPher + PHEROMONE_T0)) + eps2;
+                    forwardAngle -= alphaDeg; // positive alphaDeg = turn to the left in XZ plane
+                    if(carryingFood){
+                        // Homing pull toward nest on food return so scouts follow & reinforce trails back to nest
+                        forwardAngle += 0.35f * wrapAngleDeg(nestAngle - forwardAngle);
                     }
                 }
                 float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
@@ -2345,7 +2331,7 @@ int main(void){
                         float spawnAngle = uAngle(openArenaRng) * PI / 180.0f;
                         float spawnR = uSpawnRadius(openArenaRng);
                         Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
-                        p->forwardAngle = uAngle(openArenaRng);
+                        p->forwardAngle = spawnAngle * 180.0f / PI;
                         p->severedBonds = true;
                         p->activateRandomMovement = true;
                         particles.push_back(p);
@@ -2627,10 +2613,10 @@ int main(void){
             }
         }
         start = std::chrono::high_resolution_clock::now();
-        //Find adjacent particles
+        //Find adjacent particles (skip fluid density/viscosity neighbor search in Open Arena, Report Sec. 2.1)
         #pragma omp parallel for
         for(int i = 0; i < particles.size(); i++){
-            if(particles[i]->isWater){
+            if(currentScene != 7 && particles[i]->isWater){
                 particles[i]->findNeighbors(i, keyTable, startingIndexTable, tableSize, particles, restDistance);
                 
             }
@@ -2651,8 +2637,8 @@ int main(void){
 
             #pragma omp parallel for
             for(int i = 0; i < particles.size(); i++){
-            //Calc lambda
-                if(particles[i]->isWater){
+            //Calc lambda (skip fluid density/viscosity constraints in Open Arena, Report Sec. 2.1)
+                if(currentScene != 7 && particles[i]->isWater){
                     particles[i]->applyLambdaPositionUpdate(particles);
                 }
             }
@@ -2933,11 +2919,24 @@ int main(void){
                 }
             }
 
-            //Algorithm 1 line 16: deposit pheromone under each ant on the floor (amplified when carrying food); apply evaporation
+            //Algorithm 1 line 16: movement-scaled pheromone deposition outside nest + head-on collision sidestep
+            const float nestRadiusSq = OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS;
+            const float expectedStep = 120.0f * timestep;
             for(int i = 0; i < (int)particles.size(); i++){
                 if(particles[i]->pos.y <= particles[i]->r + 1.0f){
-                    float rate = particles[i]->carryingFood ? PHEROMONE_FOOD_DEPOSITION_RATE : PHEROMONE_DEPOSITION_RATE;
-                    openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, rate * timestep);
+                    float dxMove = particles[i]->pos.x - particles[i]->opos.x;
+                    float dzMove = particles[i]->pos.z - particles[i]->opos.z;
+                    float distMoved = sqrtf(dxMove * dxMove + dzMove * dzMove);
+                    float moveRatio = std::min(1.0f, distMoved / expectedStep);
+                    if(moveRatio < 0.35f){
+                        // Sidestep gently when blocked by a head-on contact so ants don't jam and form knots
+                        particles[i]->forwardAngle += (i % 2 == 0) ? 20.0f : -20.0f;
+                    }
+                    float distSq = particles[i]->pos.x * particles[i]->pos.x + particles[i]->pos.z * particles[i]->pos.z;
+                    if(distSq > nestRadiusSq && moveRatio > 0.1f){
+                        float rate = particles[i]->carryingFood ? PHEROMONE_FOOD_DEPOSITION_RATE : PHEROMONE_DEPOSITION_RATE;
+                        openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, rate * timestep * moveRatio);
+                    }
                 }
             }
             if(openArenaEvaporationEnabled){
