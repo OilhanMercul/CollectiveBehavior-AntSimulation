@@ -75,8 +75,9 @@ const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
 //Pheromone field & steering parameters (PDF Section 2.2, 2.3 & Table 1)
 const float PHEROMONE_CELL_SIZE = 6.0f;         // 1 mm cell = 6 simulator units
 const int PHEROMONE_GRID_RES = 1000;            // 1 m diameter -> 1000 x 1000 cells
-const float PHEROMONE_DEPOSITION_RATE = 1.0f;   // q = 1 unit/s per 1 mm cell
-const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;  // t_{1/2} = 30 min (optional)
+const float PHEROMONE_DEPOSITION_RATE = 1.0f;      // q_explore = 1 unit/s per 1 mm cell
+const float PHEROMONE_FOOD_DEPOSITION_RATE = 10.0f; // q_food = 10 units/s when carrying food back to nest
+const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;     // t_{1/2} = 30 min (optional)
 const float PHEROMONE_TURN_INTERVAL = 0.4f;     // tau = 0.4 s
 const float PHEROMONE_TURN_GAIN = 30.8f;        // A = 30.8 deg (Eq. 3)
 const float PHEROMONE_SIGMA1 = 50.0f;           // sigma_1 = 50 pheromone units
@@ -195,7 +196,7 @@ struct PheromoneGrid {
             if (c <= 1e-6f) {
                 pixels[i] = Color{0, 0, 0, 0};
             } else {
-                float intensity = c / (c + 0.25f);
+                float intensity = c / (c + 0.5f);
                 unsigned char alpha = (unsigned char)(35.0f + 195.0f * intensity);
                 pixels[i] = Color{0, 140, 220, alpha};
             }
@@ -223,14 +224,38 @@ void drawPheromoneFloor(const Texture2D &tex, float arenaRadiusRender) {
     rlEnableBackfaceCulling();
 }
 
+struct FoodSource {
+    float x;
+    float z;
+    float radius;
+    int foodRemaining;
+    int initialFood;
+};
+
+float wrapAngleDeg(float a) {
+    while (a > 180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    return a;
+}
+
 int openArenaSeed = 42;
 std::mt19937 openArenaRng(openArenaSeed);
 int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
 int openArenaReturnedAnts = 0;
+int openArenaFoodDelivered = 0;
 int openArenaStepCount = 0;
 bool openArenaTurnStep = false;
 bool openArenaEvaporationEnabled = false;
 PheromoneGrid openArenaPheromones;
+std::vector<FoodSource> openArenaFoodSources;
+
+void initOpenArenaFoodSources() {
+    openArenaFoodSources = {
+        { 1080.0f,     0.0f, 150.0f, 500, 500 }, // Source 1: 18 cm East
+        { -900.0f,  1200.0f, 150.0f, 500, 500 }, // Source 2: 25 cm South-West
+        {-1150.0f, -1550.0f, 150.0f, 500, 500 }  // Source 3: ~32.2 cm North-West
+    };
+}
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -451,6 +476,7 @@ class Particle {
         //Used for random movement
         float forwardAngle = 0.0f;
         bool backToNest = false;
+        bool carryingFood = false;
 
         //Used for erasing distance constraints after a certain number of frames (dispersal scenario)
         float timeToSeverBonds;
@@ -513,11 +539,12 @@ class Particle {
             //Open Arena (scene 7) constant-speed locomotion with pheromone steering (Algorithm 1 & Eqs. 3-4)
             if(sceneNum == 7){
                 bool headingToNestEntrance = false;
+                float nestAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
                 //If labeled back-to-nest and within 2 cm of center, head directly toward nest entrance
                 if(backToNest){
                     float distToNestSq = pos.x * pos.x + pos.z * pos.z;
                     if(distToNestSq <= OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS && distToNestSq > 0.0001f){
-                        forwardAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
+                        forwardAngle = nestAngle;
                         headingToNestEntrance = true;
                     }
                 }
@@ -534,6 +561,14 @@ class Particle {
                         float eps2 = eps2Dist(openArenaRng);
                         float alphaDeg = PHEROMONE_TURN_GAIN * ((leftPher - rightPher + eps1) / totalPher) + eps2;
                         forwardAngle -= alphaDeg; // positive alphaDeg = turn to the left in XZ plane
+                        if(carryingFood){
+                            // Homing pull toward nest on food return so scouts reinforce nest-to-food trails
+                            forwardAngle += 0.5f * wrapAngleDeg(nestAngle - forwardAngle);
+                        }
+                    }
+                    else if(carryingFood){
+                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
+                        forwardAngle = nestAngle + eps2Dist(openArenaRng);
                     }
                     else {
                         std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
@@ -1781,9 +1816,11 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
         openArenaRng.seed(openArenaSeed);
         openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
         openArenaReturnedAnts = 0;
+        openArenaFoodDelivered = 0;
         openArenaStepCount = 0;
         openArenaTurnStep = false;
         openArenaPheromones.clear();
+        initOpenArenaFoodSources();
     }
 
     
@@ -2481,6 +2518,16 @@ int main(void){
                     openArenaPheromones.syncTexture(pheromoneTex);
                 }
                 drawPheromoneFloor(pheromoneTex, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE);
+                for(int i = 0; i < (int)openArenaFoodSources.size(); i++){
+                    const FoodSource &fs = openArenaFoodSources[i];
+                    float ratio = (fs.initialFood > 0) ? ((float)fs.foodRemaining / (float)fs.initialFood) : 0.0f;
+                    float rRender = fs.radius * GLOBAL_RENDER_SCALE;
+                    float hRender = (fs.foodRemaining > 0) ? (0.04f + 0.16f * ratio) : 0.02f;
+                    Color fillCol = (fs.foodRemaining > 0) ? Color{40, 175, 70, 210} : Color{130, 130, 130, 160};
+                    Color ringCol = (fs.foodRemaining > 0) ? DARKGREEN : GRAY;
+                    DrawCylinder({fs.x * GLOBAL_RENDER_SCALE, 0.01f, fs.z * GLOBAL_RENDER_SCALE}, rRender, rRender, hRender, 24, fillCol);
+                    DrawCircle3D({fs.x * GLOBAL_RENDER_SCALE, 0.02f, fs.z * GLOBAL_RENDER_SCALE}, rRender, {1.0f, 0.0f, 0.0f}, 90.0f, ringCol);
+                }
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, BLACK);
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_NEST_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, RED);
             }
@@ -2844,27 +2891,53 @@ int main(void){
             benchmark_total[benchmark_total.size() - 1] += elapsed.count();
         }
 
-        //Open Arena (scene 7): remove ants that reached the nest center after being labeled backToNest
+        //Open Arena (scene 7): nest return, food discovery, and modulated pheromone deposition
         if(currentScene == 7){
             float nestReturnCaptureRadiusSq = (2.0f * RADIUS) * (2.0f * RADIUS);
             for(int i = (int)particles.size() - 1; i >= 0; i--){
                 if(particles[i]->backToNest){
                     float distSq = particles[i]->pos.x * particles[i]->pos.x + particles[i]->pos.z * particles[i]->pos.z;
                     if(distSq <= nestReturnCaptureRadiusSq){
+                        bool hadFood = particles[i]->carryingFood;
                         delete particles[i];
                         particles[i] = particles.back();
                         particles.pop_back();
                         transforms[i] = transforms[particles.size()];
                         openArenaReturnedAnts++;
+                        if(hadFood){
+                            openArenaFoodDelivered++;
+                            openArenaAntsInNest++;
+                        }
                     }
                 }
             }
 
-            //Algorithm 1 line 16: deposit pheromone under each ant on the floor; apply evaporation
-            const float depositAmount = PHEROMONE_DEPOSITION_RATE * timestep;
+            //Food source discovery: exploring ants on the floor pick up food and switch to nest recruitment
+            for(int i = 0; i < (int)particles.size(); i++){
+                if(!particles[i]->carryingFood && particles[i]->pos.y <= particles[i]->r + 1.0f){
+                    for(int f = 0; f < (int)openArenaFoodSources.size(); f++){
+                        FoodSource &fs = openArenaFoodSources[f];
+                        if(fs.foodRemaining <= 0){
+                            continue;
+                        }
+                        float dx = particles[i]->pos.x - fs.x;
+                        float dz = particles[i]->pos.z - fs.z;
+                        if(dx * dx + dz * dz <= fs.radius * fs.radius){
+                            particles[i]->carryingFood = true;
+                            particles[i]->backToNest = true;
+                            particles[i]->forwardAngle = atan2(-particles[i]->pos.z, -particles[i]->pos.x) * 180.0f / PI;
+                            fs.foodRemaining--;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            //Algorithm 1 line 16: deposit pheromone under each ant on the floor (amplified when carrying food); apply evaporation
             for(int i = 0; i < (int)particles.size(); i++){
                 if(particles[i]->pos.y <= particles[i]->r + 1.0f){
-                    openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, depositAmount);
+                    float rate = particles[i]->carryingFood ? PHEROMONE_FOOD_DEPOSITION_RATE : PHEROMONE_DEPOSITION_RATE;
+                    openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, rate * timestep);
                 }
             }
             if(openArenaEvaporationEnabled){
@@ -2907,7 +2980,7 @@ int main(void){
 		DrawFPS(10, 20);
         DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
         if(currentScene == 7){
-            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs) | Evap (P): %s", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep, openArenaEvaporationEnabled ? "30min" : "OFF"), 10, 60, 20, DARKGREEN);
+            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d | Food: %d (t = %.1fs) | Evap (P): %s", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaFoodDelivered, openArenaStepCount * timestep, openArenaEvaporationEnabled ? "30min" : "OFF"), 10, 60, 20, DARKGREEN);
         }
         else {
             DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
