@@ -173,7 +173,7 @@ clang++ -framework CoreVideo -framework IOKit -framework Cocoa -framework GLUT -
 | `P` | Toggle 30-minute pheromone evaporation in scene 7 |
 | `UP` / `DOWN` | Set scene 7 simulation speed to 1x, 2x, or 4x |
 | `T` | Toggle between 5-minute trail occupancy and pheromone views |
-| `C` | Toggle ant-ant contact collisions in scene 7 |
+| `C` | Toggle ant-ant contact collisions in scene 7 for comparison runs |
 
 
 ## Available Scenes
@@ -189,26 +189,26 @@ Press `4` to cycle through scenes. Press `5` to reset the current scene.
 | 4 | **Coin Drop** | A coin falls and collides with a pile of ants |
 | 5 | **Ant Tower** | Ants accumulate on a tower-shaped structure, crawling along its surface |
 | 6 | **Crushed Ants** | A mass of ants is compressed from above |
-| 7 | **Test Room** | Open-arena pheromone experiment based on Perna et al. (2012) |
+| 7 | **Open Arena** | Open-arena pheromone experiment based on Perna et al. (2012) |
 
 Each scene has its own physics parameters defined in `settings.txt`.
 
-Scene 7 uses a 1 mm floor grid, uniform pheromone deposition, and no spatial diffusion. The default trail view counts ants in a rolling window of 300 snapshots, sampled once per simulated second, like the five-minute image windows in Perna et al.; press `T` to view pheromone concentration instead. `UP`/`DOWN` run 1, 2, or 4 fixed simulation steps per rendered frame, preserving the physics timestep. Ant-ant contact collisions are enabled by default; press `C` to disable them for comparison with Perna et al.'s non-interacting agent simulation. This contact-enabled mode is an extension, since their simulation did not model direct ant-ant interactions. Food sources remain disabled; enable `OPEN_ARENA_FOOD_SOURCES_ENABLED` in `antsim.cpp` and rebuild to run the separate food-source extension. Press `P` to compare runs with no evaporation and a 30-minute half-life.
+Scene 7 uses a 1 mm floor grid, uniform pheromone deposition, and no spatial diffusion. The default trail view counts ants in a rolling window of 300 snapshots, sampled once per simulated second, like the five-minute image windows in Perna et al.; press `T` to view pheromone concentration instead. `UP`/`DOWN` run 1, 2, or 4 fixed simulation steps per rendered frame, preserving the physics timestep. Ant-ant contacts remain enabled for the Perna-based comparison; press `C` to toggle them for sensitivity runs. In `settings.txt`, `Fluid Constraints` controls density/viscosity calculations and `Bond Constraints` controls creation and resolution of particle and wall bonds. Both are `0` for scene 7 by default; contact collisions are independent and remain enabled. Food sources remain disabled; enable `OPEN_ARENA_FOOD_SOURCES_ENABLED` in `antsim.cpp` and rebuild to run the separate food-source extension. Press `P` to compare runs with no evaporation and a 30-minute half-life.
 
 ---
 
 ## Adjusting Parameters
 
-All physics parameters are stored in [`settings.txt`](settings.txt) and are read at runtime — **no recompilation needed** to change them. Simply edit the file, then reset the simulation with `5`.
+All physics parameters are stored in [`settings.txt`](settings.txt) and are reloaded at startup, scene changes, and when resetting with `5` — **no recompilation is needed after building the settings loader**. Edit the file, then press `5` to apply the selected scene's values.
 
 ### Parameter reference
 
-Each scene block follows this exact order (9 values after the scene name):
+Each scene block follows this exact order (11 values after the scene name):
 
 ```
 Scene Name          ← label only, not parsed
 Viscosity           ← how much ants resist relative motion (fluid-like damping)
-Distance Constraint Intensity  ← stiffness of bonds between ants (higher = stiffer)
+Distance Constraint Intensity  ← correction strength for particle-to-particle bonds when enabled
 Bond Split Distance ← how far apart two bonded ants can be before the bond breaks
                       (expressed as a multiplier of bond distance, e.g. 2.84 = 2.84×)
 Max Number of Bonds ← maximum bonds per ant (integer, e.g. 3)
@@ -217,6 +217,9 @@ Adhesive Strength   ← how strongly ants stick to walls and surfaces (0 = no ad
 Particle Friction   ← friction between individual ants colliding with each other
 Timestep            ← simulation time step (smaller = more accurate, but slower)
 Gravity             ← gravitational acceleration (higher = ants fall faster)
+Fluid Constraints   ← 1 enables density/viscosity constraints; 0 disables them
+Bond Constraints    ← 1 enables particle-particle and particle-wall bonds; 0 prevents their creation and resolution
+                      Collision contacts are independent and remain enabled.
 ```
 
 ### Example — settings.txt excerpt
@@ -232,6 +235,8 @@ Funnel (scene 0)
 0.1512      ← Particle Friction
 0.01        ← Timestep
 280.0       ← Gravity
+1           ← Fluid Constraints (0/1)
+1           ← Bond Constraints (0/1)
 ```
 ## Troubleshooting
 

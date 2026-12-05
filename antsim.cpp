@@ -33,9 +33,14 @@
 float timestep = 0.01f;
 //Gravity
 float gravity = 280.f;
+const int SETTINGS_HEADER_LINE_COUNT = 14;
+const int SETTINGS_SCENE_BLOCK_LINE_COUNT = 12;
 
 //Adjustable Controls (also in settings.txt)
 double globalViscSetting = 0.0;
+// Fluid and bond solvers are independent of contact collision handling.
+bool globalFluidConstraintsEnabled = true;
+bool globalBondConstraintsEnabled = true;
 double globalBondDistance = 30.0;
 double globalSplitSetting = 0.0;
 int globalBondLimit = 2; 
@@ -110,13 +115,6 @@ struct PheromoneGrid {
         gx = (int)floor((x - originX) / cellSize);
         gz = (int)floor((z - originZ) / cellSize);
         return (gx >= 0 && gx < width && gz >= 0 && gz < height);
-    }
-
-    float get(int gx, int gz) const {
-        if (gx < 0 || gx >= width || gz < 0 || gz >= height) {
-            return 0.0f;
-        }
-        return cells[gz * width + gx];
     }
 
     //Sense two 45 deg sectors centered 45 deg to either side of the heading.
@@ -341,13 +339,13 @@ void loadSettingsFromFile(string fileName, int sceneNum){
         int line = 0;
         int fileScene = -1;
         //Ignore directions
-        for(int i = 0; i < 12; i++){
+        for(int i = 0; i < SETTINGS_HEADER_LINE_COUNT; i++){
             getline(userFile, curr);
         }
         
 		while (getline(userFile, curr)) {
             //Get current scene from line number
-            if(line % 10 == 0){
+            if(line % SETTINGS_SCENE_BLOCK_LINE_COUNT == 0){
                 line++;
                 fileScene++;
                 continue;
@@ -361,6 +359,7 @@ void loadSettingsFromFile(string fileName, int sceneNum){
             //Validate that line is either an int or float
             bool isFloat = false;
             bool pointFound = false;
+            const int settingsFileLine = line + SETTINGS_HEADER_LINE_COUNT + 1;
 
             for(int i = 0; i < curr.length(); i++){
                 if(isdigit(curr[i]) || (curr[i] == '-' && i == 0)){
@@ -371,23 +370,21 @@ void loadSettingsFromFile(string fileName, int sceneNum){
                     isFloat = true;
                 }
                 else if(curr[i] == '.' && pointFound){
-                    cout << "Invalid Number on Line: " << line+11 << endl;
+                    cout << "Invalid Number on Line: " << settingsFileLine << endl;
                     exit(0);
                 }
                 else {
-                    cout << "Invalid Number on Line: " << line+11 << endl;
+                    cout << "Invalid Number on Line: " << settingsFileLine << endl;
                     exit(0);
                 }
             }
 
-            //Make sure max bonds is an integer
-            if(isFloat && line % 10 == 4){
-                cout << "Max Bonds must be an integer (see line " << line+11 << ")" << endl; 
+            const int setting = line % SETTINGS_SCENE_BLOCK_LINE_COUNT;
+            if(isFloat && (setting == 4 || setting == 10 || setting == 11)){
+                cout << "This setting must be an integer (see line " << settingsFileLine << ")" << endl;
                 exit(0);
             }
 
-            //Edit settings
-            int setting = line % 10;
             switch(setting){
                 case 1:
                     globalViscSetting = stof(curr);
@@ -415,6 +412,24 @@ void loadSettingsFromFile(string fileName, int sceneNum){
                 break;
                 case 9:
                     gravity = stof(curr);
+                break;
+                case 10: {
+                    int fluidConstraints = stoi(curr);
+                    if(fluidConstraints != 0 && fluidConstraints != 1){
+                        cout << "Fluid Constraints must be 0 or 1 (see line " << settingsFileLine << ")" << endl;
+                        exit(0);
+                    }
+                    globalFluidConstraintsEnabled = fluidConstraints == 1;
+                }
+                break;
+                case 11: {
+                    int bondConstraints = stoi(curr);
+                    if(bondConstraints != 0 && bondConstraints != 1){
+                        cout << "Bond Constraints must be 0 or 1 (see line " << settingsFileLine << ")" << endl;
+                        exit(0);
+                    }
+                    globalBondConstraintsEnabled = bondConstraints == 1;
+                }
                 break;
             }
             line++;
@@ -953,16 +968,16 @@ class Particle {
                 activateFloorFriction = true;
                 onSurface = true;
 
-                if(!setForce){
+                // Keep floor contact and friction even when adhesive bonds are disabled.
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
 
-                    
                     wallBond = true;
-                    
-                    if(sceneNum != 2 && sceneNum != 6)
-                    objBond = true;
+                    if(sceneNum != 2 && sceneNum != 6){
+                        objBond = true;
+                    }
                 }
             }
             
@@ -970,7 +985,7 @@ class Particle {
                 pos.x += (X_MAX - (pos.x+r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -982,7 +997,7 @@ class Particle {
                 pos.x += (X_MIN - (pos.x-r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -993,7 +1008,7 @@ class Particle {
                 pos.z += (Z_MAX - (pos.z+r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -1004,7 +1019,7 @@ class Particle {
                 pos.z += (Z_MIN - (pos.z-r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -1063,41 +1078,47 @@ class Particle {
 
         }
         
-        //Find neighboring particles and calculate density lambda
-        void findNeighbors(int j, SpatialKey *keyTable, int *startingIndexTable, int tableSize, vector<Particle*> &particles, map<pair<int, int>, float> &restDistance){
-            neighbors.clear();
-            
-            
+        // The shared neighbor search supports independent fluid calculations and bond creation.
+        void findNeighbors(
+            int j,
+            SpatialKey *keyTable,
+            int *startingIndexTable,
+            int tableSize,
+            vector<Particle*> &particles,
+            map<pair<int, int>, float> &restDistance,
+            bool calculateFluidConstraints,
+            bool createBondConstraints
+        ){
+            if(calculateFluidConstraints){
+                neighbors.clear();
+                gradients.clear();
+                viscosityForce = {0, 0, 0};
+            }
+
             const double poly6h = neighborSearchDistance;
-            
             double pi = 0;
-            //Each gradient calculation is slightly different depending on whether or not its a neighbor
-            Vector localGradient = {0.0, 0.0, 0.0};
+            // Separate self and neighbor gradient terms for the PBD density multiplier.
             double localGradientMag = 0.0;
-
-
-            gradients.clear();
-            viscosityForce = {0, 0, 0};
-
             double gradMag = 0;
-            double polyConst = 315/(64*PI*pow(poly6h, 9));
-            double spikyConst = -45/(PI*pow(poly6h, 6));
-            double viscosityConst = 45/(PI*pow(poly6h, 6));
-            
-            
-            //Find how many adjacent spatial hash squares to check
+            double polyConst = 0;
+            double spikyConst = 0;
+            double viscosityConst = 0;
+            if(calculateFluidConstraints){
+                // SPH kernels for density, its gradient, and viscosity.
+                polyConst = 315/(64*PI*pow(poly6h, 9));
+                spikyConst = -45/(PI*pow(poly6h, 6));
+                viscosityConst = 45/(PI*pow(poly6h, 6));
+            }
+
+            // Search nearby hash cells; the exact radius check below filters their candidates.
             int viewerDepth = floor(neighborSearchDistance / BUCKET_WIDTH);
             int bX = floor(particles[j]->pos.x / BUCKET_WIDTH);
             int bY = floor(particles[j]->pos.y / BUCKET_WIDTH);
             int bZ = floor(particles[j]->pos.z / BUCKET_WIDTH);
-            
-            
-            
+
             for(int i = -viewerDepth; i <= viewerDepth; i++){
                 for(int k = -viewerDepth; k <= viewerDepth; k++){
                     for(int l = -viewerDepth; l <= viewerDepth; l++){
-
-                        //Search through range of neighbors after finding particle bucket
                         int bucket = hashCoords(bX+i, bY+k, bZ+l) % tableSize;
                         int startingIndex = startingIndexTable[bucket];
 
@@ -1105,7 +1126,6 @@ class Particle {
                             int pIndex = keyTable[startingIndex].index;
                             
                             if(pIndex == j){
-                                
                                 startingIndex++;
                                 continue;
                             }
@@ -1114,83 +1134,67 @@ class Particle {
                             const double pY = particles[pIndex]->pos.y;
                             const double pZ = particles[pIndex]->pos.z;
 
-                            if(pY-pos.y > 40){
+                            // This surface estimate is only used by the fluid model.
+                            if(calculateFluidConstraints && pY-pos.y > 40){
                                 onSurface = false;
                             }
 
-                            //Make sure neighbor particle is in range to be considered a neighbor
+                            // Hash buckets may contain non-neighbors, so check the true distance.
                             if(distance(pos.x, pos.y, pos.z, pX, pY, pZ) < neighborSearchDistance){
-                                
-                                neighbors.push_back(pIndex);
                                 double relX = pos.x - pX;
                                 double relY = pos.y - pY;
                                 double relZ = pos.z - pZ;
                                 double relMag = distance(0, 0, 0, relX, relY, relZ);
 
+                                // Avoid normalizing a zero-length direction in the fluid gradient.
                                 if(relX == 0 && relY == 0 && relZ == 0){
                                     startingIndex++;
                                     continue;
                                 }
 
-                                if(relMag < globalBondDistance && activeDistConstraints <= globalBondLimit && !severedBonds){
+                                // Register a rest-distance link only if both particles have bond capacity.
+                                if(createBondConstraints && relMag < globalBondDistance && activeDistConstraints <= globalBondLimit && !severedBonds){
                                     
                                     #pragma omp critical
                                     {
-                                        //Create distance constraint bonds if bond space avaliable
                                         if(particles[pIndex]->activeDistConstraints <= globalBondLimit && !particles[pIndex]->severedBonds){
                                             if(j < pIndex && restDistance.count(make_pair(j, pIndex)) == 0){
                                                 restDistance[make_pair(j, pIndex)] = globalBondDistance;
                                                 activeDistConstraints++;
                                                 particles[pIndex]->activeDistConstraints++;
-                                            
                                             }
                                             else if (restDistance.count(make_pair(pIndex, j)) == 0){
                                                 restDistance[make_pair(pIndex, j)] = globalBondDistance;
                                                 activeDistConstraints++;
                                                 particles[pIndex]->activeDistConstraints++;
-                                            
                                             }
                                         }
-                                        
                                     }
-                                    
                                 }
-                                
-                                
-                                if(relMag < poly6h){
-                                    
-                                    //Poly6
+
+                                if(calculateFluidConstraints){
+                                    // Keep this list aligned with gradients for the later position update.
+                                    neighbors.push_back(pIndex);
+                                }
+                                if(calculateFluidConstraints && relMag < poly6h){
+                                    // Poly6 estimates density; the spiky gradient supplies the PBD correction.
                                     double p6val = polyConst * pow((pow(poly6h, 2) - pow(relMag, 2)), 3);
                                     pi += p6val;
-                                    //Local implementation of spikygrad
                                     double factor = spikyConst * pow(poly6h-relMag, 2) / relMag;
-                                    
-                                    
-                                    //Compute gradient of neighbors
                                     relX/=relMag; 
                                     relY/=relMag;
                                     relZ/=relMag;
                                     
                                     Vector spikygradMag = {(relX*factor), (relY*factor), (relZ*factor)};
-
-                                    //k = i case for lambda calculation
                                     localGradientMag += factor*factor;
-                                    
-                                    //Gradient of neighbor 
                                     gradients.push_back({spikygradMag.x, spikygradMag.y, spikygradMag.z});
-
-                                    //Instead do the gradient sum here rather than later
-                                    //k = j case for lambda calculation
                                     gradMag += factor*factor;
-
-
-                                    //Everything below relates to viscosity force correction
                                     double viscosityFactor = viscosityConst * (poly6h - relMag);
+                                    // Viscosity separately damps relative neighbor velocity.
                                     Vector relVel = {(particles[pIndex]->vel.x - vel.x) / density, (particles[pIndex]->vel.y - vel.y) /density, (particles[pIndex]->vel.z - vel.z) /density};
                                     viscosityForce.x += relVel.x * viscosityFactor;
                                     viscosityForce.y += relVel.y * viscosityFactor;
                                     viscosityForce.z += relVel.z * viscosityFactor;
-                                    
                                 }
                             }
 
@@ -1201,14 +1205,14 @@ class Particle {
                 }
 
             }
-            
-            
-            density = pi;
-            
+            if(!calculateFluidConstraints){
+                return;
+            }
 
+            // Convert the accumulated density and gradients into this particle's PBD multiplier.
+            density = pi;
             Ci = density/idealDensity - 1;
             
-            //Square k=i case
             gradMag += localGradientMag;
             gradMag/=idealDensity;
             
@@ -1217,12 +1221,9 @@ class Particle {
                 return;
             }
 
-            //Now that a list of gradients for all particles are gathered we can solve for lambda
+            // Relaxation softens the density correction.
             const double e = 1;
-            //e is a relaxation parameter that softens the constraint
             double nlambda = -Ci / (gradMag + e);
-
-            
             lambda = nlambda;
 
             if(isnan(pos.x) || isnan(pos.y) || isnan(pos.z)){
@@ -1232,7 +1233,7 @@ class Particle {
         
         }
         
-        //Position corrections from fluid constraints
+        // Apply the fluid density correction and its separate viscosity damping.
         void applyLambdaPositionUpdate(vector<Particle*> &particles){
 
             double updateX = 0;
@@ -1244,6 +1245,7 @@ class Particle {
                 return;
             }
             
+            // Combine this particle's multiplier with each neighbor's along the kernel gradients.
             for(int i = 0; i < neighbors.size(); i++){
                 int index = neighbors[i];
                 Vector spikygradMag = gradients[i];
@@ -1262,7 +1264,7 @@ class Particle {
             updateZ /= idealDensity;
             
 
-            //Apply position corrections according to density constraint and viscosity constraint
+            // Apply the capped density correction, then the capped viscosity displacement.
             pos.x += constrain(updateX, -20, 20);
             pos.y += constrain(updateY, -20, 20);
             pos.z += constrain(updateZ, -20, 20);
@@ -1649,8 +1651,8 @@ void ApplyMeshCollision(Mesh *mesh, Particle *particle, Vector3 meshPosition, bo
 
             
 
-            //Establish an adhesive bond
-            if(!particle->wallBond){
+            // The contact correction above is independent of this optional adhesive anchor.
+            if(globalBondConstraintsEnabled && !particle->wallBond){
                 particle->wallBondX = result.x;
                 particle->wallBondY = result.y;
                 particle->wallBondZ = result.z;
@@ -2362,7 +2364,7 @@ int main(void){
         //Allow scene to be reset
         if(IsKeyPressed(KEY_FIVE)){
             testFmarker = 0;
-            initializeParticles(particles, numParts, currentScene, restDistance, transforms, false);
+            initializeParticles(particles, numParts, currentScene, restDistance, transforms, true);
             if(currentScene == 4){
                 coinPos.x = 375;
                 coinPos.y = 1330;
@@ -2630,7 +2632,6 @@ int main(void){
                             Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
                             p->forwardAngle = spawnAngle * 180.0f / PI;
                             p->severedBonds = true;
-                            p->activateRandomMovement = true;
                             particles.push_back(p);
                             transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
                         }
@@ -2719,12 +2720,14 @@ int main(void){
             }
         }
         start = std::chrono::high_resolution_clock::now();
-        //Find adjacent particles (skip fluid density/viscosity neighbor search in Open Arena, Report Sec. 2.1)
+        // Build neighbor data only when fluid calculations or bond creation need it.
         #pragma omp parallel for
         for(int i = 0; i < particles.size(); i++){
-            if(currentScene != 7 && particles[i]->isWater){
-                particles[i]->findNeighbors(i, keyTable, startingIndexTable, tableSize, particles, restDistance);
-                
+            if((globalFluidConstraintsEnabled || globalBondConstraintsEnabled) && particles[i]->isWater){
+                particles[i]->findNeighbors(
+                    i, keyTable, startingIndexTable, tableSize, particles, restDistance,
+                    globalFluidConstraintsEnabled, globalBondConstraintsEnabled
+                );
             }
         }
         
@@ -2748,8 +2751,8 @@ int main(void){
 
             #pragma omp parallel for
             for(int i = 0; i < particles.size(); i++){
-            //Calc lambda (skip fluid density/viscosity constraints in Open Arena, Report Sec. 2.1)
-                if(currentScene != 7 && particles[i]->isWater){
+            //Apply fluid constraints when enabled in settings.txt.
+                if(globalFluidConstraintsEnabled && particles[i]->isWater){
                     particles[i]->applyLambdaPositionUpdate(particles);
                 }
             }
@@ -2768,8 +2771,8 @@ int main(void){
             }
 
             start = std::chrono::high_resolution_clock::now();
-            //Dist constraints / Adhesive bonds
-            if(currentScene != 7){
+            // Resolve wall and particle bonds only when enabled in settings.txt.
+            if(globalBondConstraintsEnabled){
                 resolveDistanceConstraints(particles, particles.size(), restDistance, distanceConstraintBalance, distanceConstraintIntensity);
             }
         
