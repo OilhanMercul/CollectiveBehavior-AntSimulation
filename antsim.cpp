@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <chrono>
+#include <random>
 #define RLIGHTS_IMPLEMENTATION
 #include "rlights.h"
 
@@ -45,13 +46,13 @@ float distanceConstraintIntensity = timestep;
 //Maximum absolute velocity of a particle
 const double cRange = 10/timestep;
 //Floor friction values
-float floorFriction[] = {0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8};
+float floorFriction[] = {0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.0};
 //How much influence does P1 have compared to P2
 float distanceConstraintBalance = 0.5f;
 //Default number of particles
 int numParts = 5500;
 //Number of particles by scene
-int sceneMaxParticles[] = {8500, 8500, 8500, 8500, 8500, 8500, 8500};
+int sceneMaxParticles[] = {8500, 8500, 8500, 8500, 8500, 8500, 8500, 1000};
 //Solver iterations - usually 4
 const int solverIter = 4;
 
@@ -63,6 +64,19 @@ float Y_MIN = 0.0f;
 float Y_MAX = 2380.0f;
 float Z_MIN = -1000;
 float Z_MAX = 1000;
+
+//Open Arena (scene 7) constants: 1 cm = 60 simulator units, 1 mm = 6 units
+const float OPEN_ARENA_RADIUS = 3000.0f; // 1 m diameter (50 cm radius)
+const float OPEN_ARENA_NEST_RADIUS = 120.0f; // 2 cm nest entrance radius
+const int OPEN_ARENA_COLONY_SIZE = 1000;
+const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
+const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
+
+int openArenaSeed = 42;
+std::mt19937 openArenaRng(openArenaSeed);
+int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+int openArenaReturnedAnts = 0;
+int openArenaStepCount = 0;
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -282,6 +296,7 @@ class Particle {
 
         //Used for random movement
         float forwardAngle = 0.0f;
+        bool backToNest = false;
 
         //Used for erasing distance constraints after a certain number of frames (dispersal scenario)
         float timeToSeverBonds;
@@ -341,8 +356,22 @@ class Particle {
                     }
                 }
             }
+            //Open Arena (scene 7) constant-speed locomotion along heading
+            if(sceneNum == 7){
+                //If labeled back-to-nest and within 2 cm of center, head directly toward nest entrance
+                if(backToNest){
+                    float distToNestSq = pos.x * pos.x + pos.z * pos.z;
+                    if(distToNestSq <= OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS && distToNestSq > 0.0001f){
+                        forwardAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
+                    }
+                }
+                float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
+                float rad = forwardAngle * PI / 180.0f;
+                Vector3 forward = {cos(rad) * speed, 0.0f, sin(rad) * speed};
+                vel = {forward.x, vel.y - invmass*gravity*timestep, forward.z};
+            }
             //Dispersal + bracket scene ground behavior random movement
-            if(activateRandomMovement && (activateFloorFriction || (onSurface && sceneNum != 1)) && sceneNum != 7){
+            else if(activateRandomMovement && (activateFloorFriction || (onSurface && sceneNum != 1)) && sceneNum != 7){
                 
                 if(rand() % 5 == 0){
                     if(GetRandomValue(0, 1) == 0){
@@ -618,6 +647,35 @@ class Particle {
         //Make sure particle stays within walls
         //Adhesive bonds may also be activated if wall/floor collisions are detected
         void keepInWalls(){
+            //Open Arena (scene 7): keep on floor + tangent alignment on circular border
+            if(sceneNum == 7){
+                if(pos.y - r / 2 < Y_MIN){
+                    pos.y = Y_MIN + r / 2;
+                }
+
+                float effectiveRadius = OPEN_ARENA_RADIUS - r;
+                float distXZ = sqrt(pos.x * pos.x + pos.z * pos.z);
+                if(distXZ > effectiveRadius && distXZ > 0.0001f){
+                    float nx = pos.x / distXZ;
+                    float nz = pos.z / distXZ;
+                    pos.x = nx * effectiveRadius;
+                    pos.z = nz * effectiveRadius;
+
+                    //Align heading tangentially to the circular border (smallest angle change)
+                    float rad = forwardAngle * PI / 180.0f;
+                    float ux = cos(rad);
+                    float uz = sin(rad);
+                    if(ux * nx + uz * nz > 0.0f){
+                        //Two unit tangents: (-nz, nx) and (nz, -nx)
+                        float dot1 = ux * (-nz) + uz * nx;
+                        float tx = (dot1 >= 0.0f) ? -nz : nz;
+                        float tz = (dot1 >= 0.0f) ? nx : -nx;
+                        forwardAngle = atan2(tz, tx) * 180.0f / PI;
+                    }
+                }
+                return;
+            }
+
             if(pos.y + r / 2 > Y_MAX){
                 pos.y += (Y_MAX - r/2 - pos.y);
                 activateFriction = true;
@@ -1376,7 +1434,16 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
     restDistance.clear();
 
     //Maintain default boundaries where needed
-    if(sceneNum != 4 && sceneNum != 1){
+    if(sceneNum == 7){
+        // 1 m x 1 m circular arena centered at (0, 0) in XZ
+        X_MIN = -OPEN_ARENA_RADIUS;
+        X_MAX = OPEN_ARENA_RADIUS;
+        Y_MIN = 0.0f;
+        Y_MAX = 1000.0f;
+        Z_MIN = -OPEN_ARENA_RADIUS;
+        Z_MAX = OPEN_ARENA_RADIUS;
+    }
+    else if(sceneNum != 4 && sceneNum != 1){
         X_MIN = 0.0f;
         X_MAX = 2000.0f;
         Y_MIN = 0.0f;
@@ -1534,10 +1601,17 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
             }
         }
     }
+    //Open Arena (scene 7) - all 1,000 ants start inside the nest and enter progressively
+    if(sceneNum == 7){
+        openArenaRng.seed(openArenaSeed);
+        openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
+        openArenaReturnedAnts = 0;
+        openArenaStepCount = 0;
+    }
 
     
     //Record the transform matrix of the particles for rendering
-    for(int i = 0; i < numParts; i++){
+    for(int i = 0; i < particles.size(); i++){
         transforms[i] = MatrixTranslate((particles[i]->pos.x)*GLOBAL_RENDER_SCALE - (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE/2.0f, (-particles[i]->pos.y)*GLOBAL_RENDER_SCALE + Y_MAX*GLOBAL_RENDER_SCALE, (particles[i]->pos.z)*GLOBAL_RENDER_SCALE - (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE/2.0f);
             
     }
@@ -1788,7 +1862,7 @@ int main(void){
     
     //Scene management
     int currentScene = 0;
-    vector<string> sceneNames = {"Funnel", "Bracket", "Plate", "Dispersal", "Coin Drop", "Ant Tower", "Crushed Ants"};
+    vector<string> sceneNames = {"Funnel", "Bracket", "Plate", "Dispersal", "Coin Drop", "Ant Tower", "Crushed Ants", "Open Arena"};
 
     vector<Particle*> particles;
     
@@ -2033,6 +2107,37 @@ int main(void){
             }
         }
 
+        //Open Arena (scene 7): colony entry from nest every 0.1 s (10 steps)
+        if(currentScene == 7){
+            if(openArenaStepCount % 10 == 0){
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
+                std::uniform_real_distribution<float> uSpawnRadius(0.0f, 20.0f);
+
+                int waitingInNest = openArenaAntsInNest;
+                for(int i = 0; i < waitingInNest; i++){
+                    if(u01(openArenaRng) < OPEN_ARENA_ENTRY_PROB_PER_01S){
+                        openArenaAntsInNest--;
+                        float spawnAngle = uAngle(openArenaRng) * PI / 180.0f;
+                        float spawnR = uSpawnRadius(openArenaRng);
+                        Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
+                        p->forwardAngle = uAngle(openArenaRng);
+                        p->severedBonds = true;
+                        p->activateRandomMovement = true;
+                        particles.push_back(p);
+                        transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
+                    }
+                }
+
+                for(int i = 0; i < (int)particles.size(); i++){
+                    if(!particles[i]->backToNest && u01(openArenaRng) < OPEN_ARENA_RETURN_RATE_PER_01S){
+                        particles[i]->backToNest = true;
+                    }
+                }
+            }
+            openArenaStepCount++;
+        }
+
         //Scene 2 - particles pour in over time instead of spawning instantly
         
         if(testFmarker < numParts && currentScene == 1 && currentFrame % 55 == 0){
@@ -2153,7 +2258,9 @@ int main(void){
         BeginMode3D(camera);
             DrawGrid(100, 1.0f);
             //Draw particles as spheres
-            DrawMeshInstanced(sphere, defaultMat, transforms, particles.size()-1);
+            if(particles.size() > 0){
+                DrawMeshInstanced(sphere, defaultMat, transforms, particles.size());
+            }
 
             
             //Visualize adhesion bonds
@@ -2182,7 +2289,13 @@ int main(void){
             }
 
             //Environment boundaries
-            DrawCubeWires({(X_MAX+X_MIN)*GLOBAL_RENDER_SCALE / 2.0f, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE/2.0f, (Z_MAX+Z_MIN)/2.0f*GLOBAL_RENDER_SCALE}, (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE, (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE, BLACK);
+            if(currentScene == 7){
+                DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, BLACK);
+                DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_NEST_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, RED);
+            }
+            else {
+                DrawCubeWires({(X_MAX+X_MIN)*GLOBAL_RENDER_SCALE / 2.0f, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE/2.0f, (Z_MAX+Z_MIN)/2.0f*GLOBAL_RENDER_SCALE}, (X_MAX-X_MIN)*GLOBAL_RENDER_SCALE, (Y_MAX-Y_MIN)*GLOBAL_RENDER_SCALE, (Z_MAX-Z_MIN)*GLOBAL_RENDER_SCALE, BLACK);
+            }
             
             //Draw either cursor or coin
             if(currentScene != 2 && currentScene != 4)
@@ -2264,10 +2377,12 @@ int main(void){
         Other info on spatial hashing:
         https://github.com/matthias-research/pages/blob/master/tenMinutePhysics/11-hashing.pdf
         */
-        qsort((void*) keyTable, numParts, sizeof(SpatialKey), compareKeys);
+        if(particles.size() > 0){
+            qsort((void*) keyTable, particles.size(), sizeof(SpatialKey), compareKeys);
+        }
 
         //Mark the starting index of each bucket
-        for(int i = 0; i < numParts; i++){
+        for(int i = 0; i < particles.size(); i++){
             int currentBucket = keyTable[i].bucket;
             if(startingIndexTable[currentBucket] > i || startingIndexTable[currentBucket] == -1){
                 startingIndexTable[currentBucket] = i;
@@ -2319,7 +2434,7 @@ int main(void){
 
             start = std::chrono::high_resolution_clock::now();
             //Dist constraints / Adhesive bonds
-            resolveDistanceConstraints(particles, numParts, restDistance, distanceConstraintBalance, distanceConstraintIntensity);
+            resolveDistanceConstraints(particles, particles.size(), restDistance, distanceConstraintBalance, distanceConstraintIntensity);
         
             end = std::chrono::high_resolution_clock::now();
             elapsed = end - start;
@@ -2538,11 +2653,31 @@ int main(void){
             benchmark_total[benchmark_total.size() - 1] += elapsed.count();
         }
 
+        //Open Arena (scene 7): remove ants that reached the nest center after being labeled backToNest
+        if(currentScene == 7){
+            float nestReturnCaptureRadiusSq = (2.0f * RADIUS) * (2.0f * RADIUS);
+            for(int i = (int)particles.size() - 1; i >= 0; i--){
+                if(particles[i]->backToNest){
+                    float distSq = particles[i]->pos.x * particles[i]->pos.x + particles[i]->pos.z * particles[i]->pos.z;
+                    if(distSq <= nestReturnCaptureRadiusSq){
+                        delete particles[i];
+                        particles[i] = particles.back();
+                        particles.pop_back();
+                        transforms[i] = transforms[particles.size()];
+                        openArenaReturnedAnts++;
+                    }
+                }
+            }
+        }
+
         //Recording frame data
         if(isRecording){
             if(currentFrame < FRAME_DATA_LIMIT){
-                if(currentScene != 1){
-                writeFrameToFile("frames.txt", particles, numParts);
+                if(currentScene == 7){
+                    writeFrameToFile("frames.txt", particles, particles.size());
+                }
+                else if(currentScene != 1){
+                    writeFrameToFile("frames.txt", particles, numParts);
                 }
                 else {
                     writeFrameToFile("frames.txt", particles, testFmarker);
@@ -2569,8 +2704,13 @@ int main(void){
 		//Directions/Information Text
 		DrawFPS(10, 20);
         DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
-        DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
-        DrawText(TextFormat("Scene: %s", sceneNames[currentScene].c_str()), screenWidth/2.0f - 100, 30, 20, DARKGREEN);
+        if(currentScene == 7){
+            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
+        }
+        else {
+            DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
+        }
+         DrawText(TextFormat("Scene: %s", sceneNames[currentScene].c_str()), screenWidth/2.0f - 100, 30, 20, DARKGREEN);
         if(!viewerMode){
             DrawText("Controlling: 3D CURSOR\nWASD + QE to move, 1-3 to change size\n\nSHIFT to switch to CAMERA", 10, 100, 20, DARKGREEN);
         }

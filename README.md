@@ -57,7 +57,7 @@ Analyze and present the results.
 ## 🧭 Documentation
 
 - 🚀 **[SETUP.md](SETUP.md)** — **Complete Setup & Launch Guide** (Compiling on Windows/macOS, simulation controls, scene catalogue, parameter tuning guide, recording data, troubleshooting).
-- 
+
 ## 📚 References
 
 ### Core References
