@@ -72,11 +72,16 @@ const int OPEN_ARENA_COLONY_SIZE = 1000;
 const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
 const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
 
-//Pheromone field parameters (PDF Section 2.3 & Table 1)
+//Pheromone field & steering parameters (PDF Section 2.2, 2.3 & Table 1)
 const float PHEROMONE_CELL_SIZE = 6.0f;         // 1 mm cell = 6 simulator units
 const int PHEROMONE_GRID_RES = 1000;            // 1 m diameter -> 1000 x 1000 cells
 const float PHEROMONE_DEPOSITION_RATE = 1.0f;   // q = 1 unit/s per 1 mm cell
 const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;  // t_{1/2} = 30 min (optional)
+const float PHEROMONE_TURN_INTERVAL = 0.4f;     // tau = 0.4 s
+const float PHEROMONE_TURN_GAIN = 30.8f;        // A = 30.8 deg (Eq. 3)
+const float PHEROMONE_SIGMA1 = 50.0f;           // sigma_1 = 50 pheromone units
+const float PHEROMONE_SIGMA2 = 15.0f;           // sigma_2 = 15 deg
+const float PHEROMONE_SENSE_RADIUS = 120.0f;    // rho = 2 cm = 120 simulator units
 
 //2D pheromone grid on the arena floor (no spatial diffusion, per PDF Section 2.3)
 struct PheromoneGrid {
@@ -109,6 +114,55 @@ struct PheromoneGrid {
             return 0.0f;
         }
         return cells[gz * width + gx];
+    }
+
+    //Sense pheromone in two 45 deg sectors centered at +-45 deg of heading, radius rho = 2 cm (PDF Section 2.3)
+    void sense(float x, float z, float forwardAngleDeg, float &leftSum, float &rightSum) const {
+        leftSum = 0.0f;
+        rightSum = 0.0f;
+        if (cells.empty()) {
+            return;
+        }
+
+        const float rad = forwardAngleDeg * PI / 180.0f;
+        const float ux = cosf(rad);
+        const float uz = sinf(rad);
+        const float radius = PHEROMONE_SENSE_RADIUS;
+        const float radiusSq = radius * radius;
+        const float tanMin = 0.41421356f; // tan(22.5 deg)
+        const float tanMax = 2.41421356f; // tan(67.5 deg)
+
+        const int minGx = std::max(0, (int)floor((x - radius - originX) / cellSize));
+        const int maxGx = std::min(width - 1, (int)floor((x + radius - originX) / cellSize));
+        const int minGz = std::max(0, (int)floor((z - radius - originZ) / cellSize));
+        const int maxGz = std::min(height - 1, (int)floor((z + radius - originZ) / cellSize));
+
+        for (int gz = minGz; gz <= maxGz; gz++) {
+            const float cz = originZ + (gz + 0.5f) * cellSize;
+            const float dz = cz - z;
+            for (int gx = minGx; gx <= maxGx; gx++) {
+                const float cx = originX + (gx + 0.5f) * cellSize;
+                const float dx = cx - x;
+                const float distSq = dx * dx + dz * dz;
+                if (distSq > radiusSq || distSq <= 1e-6f) {
+                    continue;
+                }
+                const float proj = ux * dx + uz * dz;
+                if (proj <= 0.0f) {
+                    continue;
+                }
+                const float leftComp = uz * dx - ux * dz;
+                const float absLeft = fabsf(leftComp);
+                if (absLeft >= proj * tanMin && absLeft <= proj * tanMax) {
+                    const float c = cells[gz * width + gx];
+                    if (leftComp > 0.0f) {
+                        leftSum += c;
+                    } else {
+                        rightSum += c;
+                    }
+                }
+            }
+        }
     }
 
     void deposit(float x, float z, float amount) {
@@ -174,6 +228,7 @@ std::mt19937 openArenaRng(openArenaSeed);
 int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
 int openArenaReturnedAnts = 0;
 int openArenaStepCount = 0;
+bool openArenaTurnStep = false;
 bool openArenaEvaporationEnabled = false;
 PheromoneGrid openArenaPheromones;
 
@@ -455,13 +510,34 @@ class Particle {
                     }
                 }
             }
-            //Open Arena (scene 7) constant-speed locomotion along heading
+            //Open Arena (scene 7) constant-speed locomotion with pheromone steering (Algorithm 1 & Eqs. 3-4)
             if(sceneNum == 7){
+                bool headingToNestEntrance = false;
                 //If labeled back-to-nest and within 2 cm of center, head directly toward nest entrance
                 if(backToNest){
                     float distToNestSq = pos.x * pos.x + pos.z * pos.z;
                     if(distToNestSq <= OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS && distToNestSq > 0.0001f){
                         forwardAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
+                        headingToNestEntrance = true;
+                    }
+                }
+                //Every tau = 0.4 s, sense L_i, R_i and rotate heading by alpha_i (Eq. 3)
+                if(!headingToNestEntrance && openArenaTurnStep && pos.y <= r + 1.0f){
+                    float leftPher = 0.0f;
+                    float rightPher = 0.0f;
+                    openArenaPheromones.sense(pos.x, pos.z, forwardAngle, leftPher, rightPher);
+                    float totalPher = leftPher + rightPher;
+                    if(totalPher > 0.0f){
+                        std::normal_distribution<float> eps1Dist(0.0f, PHEROMONE_SIGMA1);
+                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
+                        float eps1 = eps1Dist(openArenaRng);
+                        float eps2 = eps2Dist(openArenaRng);
+                        float alphaDeg = PHEROMONE_TURN_GAIN * ((leftPher - rightPher + eps1) / totalPher) + eps2;
+                        forwardAngle -= alphaDeg; // positive alphaDeg = turn to the left in XZ plane
+                    }
+                    else {
+                        std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
+                        forwardAngle = uAngle(openArenaRng);
                     }
                 }
                 float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
@@ -1706,6 +1782,7 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
         openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
         openArenaReturnedAnts = 0;
         openArenaStepCount = 0;
+        openArenaTurnStep = false;
         openArenaPheromones.clear();
     }
 
@@ -2217,6 +2294,8 @@ int main(void){
 
         //Open Arena (scene 7): colony entry from nest every 0.1 s (10 steps)
         if(currentScene == 7){
+            int turnIntervalSteps = std::max(1, (int)round(PHEROMONE_TURN_INTERVAL / timestep));
+            openArenaTurnStep = (openArenaStepCount % turnIntervalSteps == 0);
             if(openArenaStepCount % 10 == 0){
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
