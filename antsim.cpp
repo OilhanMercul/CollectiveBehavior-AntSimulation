@@ -72,11 +72,110 @@ const int OPEN_ARENA_COLONY_SIZE = 1000;
 const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
 const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
 
+//Pheromone field parameters (PDF Section 2.3 & Table 1)
+const float PHEROMONE_CELL_SIZE = 6.0f;         // 1 mm cell = 6 simulator units
+const int PHEROMONE_GRID_RES = 1000;            // 1 m diameter -> 1000 x 1000 cells
+const float PHEROMONE_DEPOSITION_RATE = 1.0f;   // q = 1 unit/s per 1 mm cell
+const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;  // t_{1/2} = 30 min (optional)
+
+//2D pheromone grid on the arena floor (no spatial diffusion, per PDF Section 2.3)
+struct PheromoneGrid {
+    int width = PHEROMONE_GRID_RES;
+    int height = PHEROMONE_GRID_RES;
+    float cellSize = PHEROMONE_CELL_SIZE;
+    float originX = -OPEN_ARENA_RADIUS;
+    float originZ = -OPEN_ARENA_RADIUS;
+    std::vector<float> cells;
+    std::vector<Color> pixels;
+    bool textureDirty = true;
+
+    void clear() {
+        cells.assign(width * height, 0.0f);
+        pixels.assign(width * height, Color{0, 0, 0, 0});
+        textureDirty = true;
+    }
+
+    bool worldToCell(float x, float z, int &gx, int &gz) const {
+        if (x * x + z * z > OPEN_ARENA_RADIUS * OPEN_ARENA_RADIUS) {
+            return false;
+        }
+        gx = (int)floor((x - originX) / cellSize);
+        gz = (int)floor((z - originZ) / cellSize);
+        return (gx >= 0 && gx < width && gz >= 0 && gz < height);
+    }
+
+    float get(int gx, int gz) const {
+        if (gx < 0 || gx >= width || gz < 0 || gz >= height) {
+            return 0.0f;
+        }
+        return cells[gz * width + gx];
+    }
+
+    void deposit(float x, float z, float amount) {
+        int gx = 0;
+        int gz = 0;
+        if (worldToCell(x, z, gx, gz)) {
+            cells[gz * width + gx] += amount;
+            textureDirty = true;
+        }
+    }
+
+    void evaporate(float dt, float halfLifeSec) {
+        if (halfLifeSec <= 0.0f || dt <= 0.0f) {
+            return;
+        }
+        const float decay = powf(2.0f, -dt / halfLifeSec);
+        const int n = (int)cells.size();
+        #pragma omp parallel for
+        for (int i = 0; i < n; i++) {
+            cells[i] *= decay;
+        }
+        textureDirty = true;
+    }
+
+    void syncTexture(Texture2D &tex) {
+        const int n = (int)cells.size();
+        #pragma omp parallel for
+        for (int i = 0; i < n; i++) {
+            float c = cells[i];
+            if (c <= 1e-6f) {
+                pixels[i] = Color{0, 0, 0, 0};
+            } else {
+                float intensity = c / (c + 0.25f);
+                unsigned char alpha = (unsigned char)(35.0f + 195.0f * intensity);
+                pixels[i] = Color{0, 140, 220, alpha};
+            }
+        }
+        UpdateTexture(tex, pixels.data());
+        textureDirty = false;
+    }
+};
+
+void drawPheromoneFloor(const Texture2D &tex, float arenaRadiusRender) {
+    const float y = 0.01f;
+    rlDisableBackfaceCulling();
+    rlDisableDepthMask();
+    rlSetTexture(tex.id);
+    rlBegin(RL_QUADS);
+        rlColor4ub(255, 255, 255, 255);
+        rlNormal3f(0.0f, 1.0f, 0.0f);
+        rlTexCoord2f(0.0f, 0.0f); rlVertex3f(-arenaRadiusRender, y, -arenaRadiusRender);
+        rlTexCoord2f(0.0f, 1.0f); rlVertex3f(-arenaRadiusRender, y,  arenaRadiusRender);
+        rlTexCoord2f(1.0f, 1.0f); rlVertex3f( arenaRadiusRender, y,  arenaRadiusRender);
+        rlTexCoord2f(1.0f, 0.0f); rlVertex3f( arenaRadiusRender, y, -arenaRadiusRender);
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    rlEnableBackfaceCulling();
+}
+
 int openArenaSeed = 42;
 std::mt19937 openArenaRng(openArenaSeed);
 int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
 int openArenaReturnedAnts = 0;
 int openArenaStepCount = 0;
+bool openArenaEvaporationEnabled = false;
+PheromoneGrid openArenaPheromones;
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -1607,6 +1706,7 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
         openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
         openArenaReturnedAnts = 0;
         openArenaStepCount = 0;
+        openArenaPheromones.clear();
     }
 
     
@@ -2000,6 +2100,11 @@ int main(void){
     bool isRecording = false;
     int currentFrame = 0;
 
+    //Pheromone floor texture for Open Arena (scene 7)
+    Image pheromoneImg = GenImageColor(PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, BLANK);
+    Texture2D pheromoneTex = LoadTextureFromImage(pheromoneImg);
+    UnloadImage(pheromoneImg);
+
 	
 	while(!WindowShouldClose()){
         //Record start time of frame
@@ -2105,6 +2210,9 @@ int main(void){
             for(int i = 0; i < decisionRegionCount; i++){
                 cout << "Gap " << i << ": " << holeCounts[i] << "\n";
             }
+        }
+        if(currentScene == 7 && IsKeyPressed(KEY_P)){
+            openArenaEvaporationEnabled = !openArenaEvaporationEnabled;
         }
 
         //Open Arena (scene 7): colony entry from nest every 0.1 s (10 steps)
@@ -2290,6 +2398,10 @@ int main(void){
 
             //Environment boundaries
             if(currentScene == 7){
+                if(openArenaPheromones.textureDirty && (openArenaStepCount % 5 == 1)){
+                    openArenaPheromones.syncTexture(pheromoneTex);
+                }
+                drawPheromoneFloor(pheromoneTex, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE);
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, BLACK);
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_NEST_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, RED);
             }
@@ -2668,6 +2780,17 @@ int main(void){
                     }
                 }
             }
+
+            //Algorithm 1 line 16: deposit pheromone under each ant on the floor; apply evaporation
+            const float depositAmount = PHEROMONE_DEPOSITION_RATE * timestep;
+            for(int i = 0; i < (int)particles.size(); i++){
+                if(particles[i]->pos.y <= particles[i]->r + 1.0f){
+                    openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, depositAmount);
+                }
+            }
+            if(openArenaEvaporationEnabled){
+                openArenaPheromones.evaporate(timestep, PHEROMONE_HALF_LIFE_SEC);
+            }
         }
 
         //Recording frame data
@@ -2705,7 +2828,7 @@ int main(void){
 		DrawFPS(10, 20);
         DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
         if(currentScene == 7){
-            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
+            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs) | Evap (P): %s", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep, openArenaEvaporationEnabled ? "30min" : "OFF"), 10, 60, 20, DARKGREEN);
         }
         else {
             DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
@@ -2790,6 +2913,7 @@ int main(void){
 	}
 	
     //Clear Objects
+    UnloadTexture(pheromoneTex);
     free(transforms);
     free(adhesionTransforms);
     for(int i = 0; i < particles.size(); i++){
