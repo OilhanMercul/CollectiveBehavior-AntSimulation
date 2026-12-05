@@ -170,6 +170,10 @@ clang++ -framework CoreVideo -framework IOKit -framework Cocoa -framework GLUT -
 | `6` / `7` | Start / stop recording particle positions to `frames.txt` |
 | `8` / `9` | Start / stop recording FPS data to a `.csv` file |
 | `M` | Print all particle positions to the terminal |
+| `P` | Toggle 30-minute pheromone evaporation in scene 7 |
+| `UP` / `DOWN` | Set scene 7 simulation speed to 1x, 2x, or 4x |
+| `T` | Toggle between 5-minute trail occupancy and pheromone views |
+| `C` | Toggle ant-ant contact collisions in scene 7 |
 
 
 ## Available Scenes
@@ -185,9 +189,11 @@ Press `4` to cycle through scenes. Press `5` to reset the current scene.
 | 4 | **Coin Drop** | A coin falls and collides with a pile of ants |
 | 5 | **Ant Tower** | Ants accumulate on a tower-shaped structure, crawling along its surface |
 | 6 | **Crushed Ants** | A mass of ants is compressed from above |
-| 7 | **Test Room** | Empty arena — used for pheromone trail experiments |
+| 7 | **Test Room** | Open-arena pheromone experiment based on Perna et al. (2012) |
 
 Each scene has its own physics parameters defined in `settings.txt`.
+
+Scene 7 uses a 1 mm floor grid, uniform pheromone deposition, and no spatial diffusion. The default trail view counts ants in a rolling window of 300 snapshots, sampled once per simulated second, like the five-minute image windows in Perna et al.; press `T` to view pheromone concentration instead. `UP`/`DOWN` run 1, 2, or 4 fixed simulation steps per rendered frame, preserving the physics timestep. Ant-ant contact collisions are enabled by default; press `C` to disable them for comparison with Perna et al.'s non-interacting agent simulation. This contact-enabled mode is an extension, since their simulation did not model direct ant-ant interactions. Food sources remain disabled; enable `OPEN_ARENA_FOOD_SOURCES_ENABLED` in `antsim.cpp` and rebuild to run the separate food-source extension. Press `P` to compare runs with no evaporation and a 30-minute half-life.
 
 ---
 
