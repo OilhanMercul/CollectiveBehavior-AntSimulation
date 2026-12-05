@@ -9,6 +9,8 @@ Adhesive Strength
 Particle Friction
 Timestep
 Gravity
+Fluid Constraints (0 = off, 1 = on)
+Bond Constraints (0 = off, 1 = on)
 ///////////////////////
 Funnel (scene 0)
 0.408
@@ -20,6 +22,8 @@ Funnel (scene 0)
 0.1512
 0.01
 280.0
+1
+1
 Bracket (scene 1)
 0.408
 0.0308
@@ -30,6 +34,8 @@ Bracket (scene 1)
 0.1512
 0.01
 280.0
+1
+1
 Plate (scene 2)
 0.408
 0.0308
@@ -40,6 +46,8 @@ Plate (scene 2)
 0.1512
 0.01
 280.0
+1
+1
 None (scene 3)
 0.408
 0.0308
@@ -50,6 +58,8 @@ None (scene 3)
 0.1512
 0.01
 280.0
+1
+1
 Coin Drop (scene 4)
 0.408
 0.0308
@@ -60,6 +70,8 @@ Coin Drop (scene 4)
 0.1512
 0.01
 280.0
+1
+1
 Ant Tower (scene 5)
 0.408
 0.0308
@@ -70,6 +82,8 @@ Ant Tower (scene 5)
 0.1512
 0.01
 280.0
+1
+1
 Crushed Ants (scene 6)
 0.408
 0.0308
@@ -80,13 +94,17 @@ Crushed Ants (scene 6)
 0.1512
 0.01
 280.0
+1
+1
 Open Arena (scene 7)
-0.408
-0.0308
-2.84
+0.0
+0.0
+0.0
 3
 0.208
 0.0
 0.1512
 0.01
 280.0
+0
+1
