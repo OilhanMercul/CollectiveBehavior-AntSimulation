@@ -77,7 +77,7 @@ cd "/c/Users/<YourName>/Documents/Cours/Collective Behavior/CollectiveBehavior-A
 Verify you are in the right place:
 
 ```bash
-dir
+ls
 # You should see: antsim.cpp  lib/  models/  settings.txt  ...
 ```
 
