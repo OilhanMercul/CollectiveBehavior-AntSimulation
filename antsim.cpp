@@ -6,6 +6,7 @@
 #include "rlgl.h"
 #include <algorithm>
 #include <omp.h>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <fstream>
@@ -32,9 +33,14 @@
 float timestep = 0.01f;
 //Gravity
 float gravity = 280.f;
+const int SETTINGS_HEADER_LINE_COUNT = 14;
+const int SETTINGS_SCENE_BLOCK_LINE_COUNT = 12;
 
 //Adjustable Controls (also in settings.txt)
 double globalViscSetting = 0.0;
+// Fluid and bond solvers are independent of contact collision handling.
+bool globalFluidConstraintsEnabled = true;
+bool globalBondConstraintsEnabled = true;
 double globalBondDistance = 30.0;
 double globalSplitSetting = 0.0;
 int globalBondLimit = 2; 
@@ -71,12 +77,240 @@ const float OPEN_ARENA_NEST_RADIUS = 120.0f; // 2 cm nest entrance radius
 const int OPEN_ARENA_COLONY_SIZE = 1000;
 const float OPEN_ARENA_ENTRY_PROB_PER_01S = 1.0f / 1000.0f;
 const double OPEN_ARENA_RETURN_RATE_PER_01S = 0.1 / 600.0; // 1 per 10 min
+const bool OPEN_ARENA_FOOD_SOURCES_ENABLED = false; // Perna et al. baseline has no food in the arena
+
+//Pheromone field & steering parameters (PDF Section 2.2, 2.3 & Table 1)
+const float PHEROMONE_CELL_SIZE = 6.0f;         // 1 mm cell = 6 simulator units
+const int PHEROMONE_GRID_RES = 1000;            // 1 m diameter -> 1000 x 1000 cells
+const float PHEROMONE_DEPOSITION_RATE = 1.0f;    // q = 1 unit/s per 1 mm cell, independent of travel direction
+const float PHEROMONE_HALF_LIFE_SEC = 1800.0f;     // t_{1/2} = 30 min (optional)
+const float PHEROMONE_TURN_INTERVAL = 0.4f;     // tau = 0.4 s
+const float PHEROMONE_TURN_GAIN = 30.8f;        // A_0 = 30.80 deg (Perna et al. fit)
+const float PHEROMONE_SIGMA1 = 50.0f;           // sigma_1 = 50 pheromone units
+const float PHEROMONE_SIGMA2 = 15.0f;           // sigma_2 = 15 deg
+const float PHEROMONE_SENSE_RADIUS = 120.0f;    // rho = 2 cm = 120 simulator units
+const int TRAIL_DENSITY_WINDOW_SECONDS = 300;
+
+//2D pheromone grid on the arena floor (no spatial diffusion, per PDF Section 2.3)
+struct PheromoneGrid {
+    int width = PHEROMONE_GRID_RES;
+    int height = PHEROMONE_GRID_RES;
+    float cellSize = PHEROMONE_CELL_SIZE;
+    float originX = -OPEN_ARENA_RADIUS;
+    float originZ = -OPEN_ARENA_RADIUS;
+    std::vector<float> cells;
+    std::vector<Color> pixels;
+    bool textureDirty = true;
+
+    void clear() {
+        cells.assign(width * height, 0.0f);
+        pixels.assign(width * height, Color{0, 0, 0, 0});
+        textureDirty = true;
+    }
+
+    bool worldToCell(float x, float z, int &gx, int &gz) const {
+        if (x * x + z * z > OPEN_ARENA_RADIUS * OPEN_ARENA_RADIUS) {
+            return false;
+        }
+        gx = (int)floor((x - originX) / cellSize);
+        gz = (int)floor((z - originZ) / cellSize);
+        return (gx >= 0 && gx < width && gz >= 0 && gz < height);
+    }
+
+    //Sense two 45 deg sectors centered 45 deg to either side of the heading.
+    void sense(float x, float z, float forwardAngleDeg, float &leftSum, float &rightSum) const {
+        leftSum = 0.0f;
+        rightSum = 0.0f;
+        if (cells.empty()) {
+            return;
+        }
+
+        const float rad = forwardAngleDeg * PI / 180.0f;
+        const float ux = cosf(rad);
+        const float uz = sinf(rad);
+        const float radius = PHEROMONE_SENSE_RADIUS;
+        const float radiusSq = radius * radius;
+        const float tanMin = 0.41421356f; // tan(22.5 deg)
+        const float tanMax = 2.41421356f; // tan(67.5 deg)
+
+        const int minGx = std::max(0, (int)floor((x - radius - originX) / cellSize));
+        const int maxGx = std::min(width - 1, (int)floor((x + radius - originX) / cellSize));
+        const int minGz = std::max(0, (int)floor((z - radius - originZ) / cellSize));
+        const int maxGz = std::min(height - 1, (int)floor((z + radius - originZ) / cellSize));
+
+        for (int gz = minGz; gz <= maxGz; gz++) {
+            const float cz = originZ + (gz + 0.5f) * cellSize;
+            const float dz = cz - z;
+            for (int gx = minGx; gx <= maxGx; gx++) {
+                const float cx = originX + (gx + 0.5f) * cellSize;
+                const float dx = cx - x;
+                const float distSq = dx * dx + dz * dz;
+                if (distSq > radiusSq || distSq <= 1e-6f) {
+                    continue;
+                }
+                const float proj = ux * dx + uz * dz;
+                if (proj <= 0.0f) {
+                    continue;
+                }
+                const float leftComp = uz * dx - ux * dz;
+                const float absLeft = fabsf(leftComp);
+                if (absLeft >= proj * tanMin && absLeft <= proj * tanMax) {
+                    const float c = cells[gz * width + gx];
+                    if (leftComp > 0.0f) {
+                        leftSum += c;
+                    } else if (leftComp < 0.0f) {
+                        rightSum += c;
+                    }
+                }
+            }
+        }
+    }
+
+    void deposit(float x, float z, float amount) {
+        int gx = 0;
+        int gz = 0;
+        if (worldToCell(x, z, gx, gz)) {
+            cells[gz * width + gx] += amount;
+            textureDirty = true;
+        }
+    }
+
+    void evaporate(float dt, float halfLifeSec) {
+        if (halfLifeSec <= 0.0f || dt <= 0.0f) {
+            return;
+        }
+        const float decay = powf(2.0f, -dt / halfLifeSec);
+        const int n = (int)cells.size();
+        #pragma omp parallel for
+        for (int i = 0; i < n; i++) {
+            cells[i] *= decay;
+        }
+        textureDirty = true;
+    }
+
+    void syncTexture(Texture2D &tex) {
+        const int n = (int)cells.size();
+        #pragma omp parallel for
+        for (int i = 0; i < n; i++) {
+            float c = cells[i];
+            if (c <= 1e-6f) {
+                pixels[i] = Color{0, 0, 0, 0};
+            } else {
+                float intensity = c / (c + 0.4f);
+                unsigned char alpha = (unsigned char)(215.0f * intensity);
+                pixels[i] = Color{0, 140, 220, alpha};
+            }
+        }
+        UpdateTexture(tex, pixels.data());
+        textureDirty = false;
+    }
+};
+
+struct TrailDensityGrid {
+    std::vector<std::uint32_t> visits;
+    std::vector<Color> pixels;
+    std::vector<std::vector<int>> snapshots;
+    int nextSnapshot = 0;
+    bool textureDirty = true;
+
+    void clear() {
+        const int cellCount = PHEROMONE_GRID_RES * PHEROMONE_GRID_RES;
+        visits.assign(cellCount, 0);
+        pixels.assign(cellCount, Color{0, 0, 0, 0});
+        snapshots.assign(TRAIL_DENSITY_WINDOW_SECONDS, std::vector<int>());
+        nextSnapshot = 0;
+        textureDirty = true;
+    }
+
+    void recordSnapshot(std::vector<int> &cellIndices) {
+        std::vector<int> &expired = snapshots[nextSnapshot];
+        for (int cell : expired) {
+            if (visits[cell] > 0) {
+                visits[cell]--;
+            }
+        }
+
+        expired.swap(cellIndices);
+        for (int cell : expired) {
+            visits[cell]++;
+        }
+
+        nextSnapshot = (nextSnapshot + 1) % TRAIL_DENSITY_WINDOW_SECONDS;
+        textureDirty = true;
+    }
+
+    void syncTexture(Texture2D &tex) {
+        const int cellCount = (int)visits.size();
+        #pragma omp parallel for
+        for (int i = 0; i < cellCount; i++) {
+            const float count = (float)visits[i];
+            if (count <= 0.0f) {
+                pixels[i] = Color{0, 0, 0, 0};
+            } else {
+                const float intensity = count / (count + 8.0f);
+                const unsigned char alpha = (unsigned char)(230.0f * intensity);
+                pixels[i] = Color{240, 85, 35, alpha};
+            }
+        }
+        UpdateTexture(tex, pixels.data());
+        textureDirty = false;
+    }
+};
+
+void drawPheromoneFloor(const Texture2D &tex, float arenaRadiusRender) {
+    const float y = 0.01f;
+    rlDisableBackfaceCulling();
+    rlDisableDepthMask();
+    rlSetTexture(tex.id);
+    rlBegin(RL_QUADS);
+        rlColor4ub(255, 255, 255, 255);
+        rlNormal3f(0.0f, 1.0f, 0.0f);
+        rlTexCoord2f(0.0f, 0.0f); rlVertex3f(-arenaRadiusRender, y, -arenaRadiusRender);
+        rlTexCoord2f(0.0f, 1.0f); rlVertex3f(-arenaRadiusRender, y,  arenaRadiusRender);
+        rlTexCoord2f(1.0f, 1.0f); rlVertex3f( arenaRadiusRender, y,  arenaRadiusRender);
+        rlTexCoord2f(1.0f, 0.0f); rlVertex3f( arenaRadiusRender, y, -arenaRadiusRender);
+    rlEnd();
+    rlSetTexture(0);
+    rlEnableDepthMask();
+    rlEnableBackfaceCulling();
+}
+
+struct FoodSource {
+    float x;
+    float z;
+    float radius;
+    int foodRemaining;
+    int initialFood;
+};
+
+float wrapAngleDeg(float a) {
+    while (a > 180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    return a;
+}
 
 int openArenaSeed = 42;
 std::mt19937 openArenaRng(openArenaSeed);
 int openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
 int openArenaReturnedAnts = 0;
+int openArenaFoodDelivered = 0;
 int openArenaStepCount = 0;
+bool openArenaTurnStep = false;
+bool openArenaEvaporationEnabled = false;
+bool openArenaShowTrailDensity = true;
+bool openArenaAntContactsEnabled = true;
+int openArenaSpeedMultiplier = 1;
+PheromoneGrid openArenaPheromones;
+TrailDensityGrid openArenaTrailDensity;
+std::vector<FoodSource> openArenaFoodSources;
+
+void initOpenArenaFoodSources() {
+    openArenaFoodSources = {
+        { 1080.0f,     0.0f, 150.0f, 500, 500 }, // Source 1: 18 cm East
+        { -900.0f,  1200.0f, 150.0f, 500, 500 }, // Source 2: 25 cm South-West
+        {-1150.0f, -1550.0f, 150.0f, 500, 500 }  // Source 3: ~32.2 cm North-West
+    };
+}
 
 //Bracket Scenario Variables
 //Indicates locations of where there are holes that need to be filled
@@ -105,13 +339,13 @@ void loadSettingsFromFile(string fileName, int sceneNum){
         int line = 0;
         int fileScene = -1;
         //Ignore directions
-        for(int i = 0; i < 12; i++){
+        for(int i = 0; i < SETTINGS_HEADER_LINE_COUNT; i++){
             getline(userFile, curr);
         }
         
 		while (getline(userFile, curr)) {
             //Get current scene from line number
-            if(line % 10 == 0){
+            if(line % SETTINGS_SCENE_BLOCK_LINE_COUNT == 0){
                 line++;
                 fileScene++;
                 continue;
@@ -125,6 +359,7 @@ void loadSettingsFromFile(string fileName, int sceneNum){
             //Validate that line is either an int or float
             bool isFloat = false;
             bool pointFound = false;
+            const int settingsFileLine = line + SETTINGS_HEADER_LINE_COUNT + 1;
 
             for(int i = 0; i < curr.length(); i++){
                 if(isdigit(curr[i]) || (curr[i] == '-' && i == 0)){
@@ -135,23 +370,21 @@ void loadSettingsFromFile(string fileName, int sceneNum){
                     isFloat = true;
                 }
                 else if(curr[i] == '.' && pointFound){
-                    cout << "Invalid Number on Line: " << line+11 << endl;
+                    cout << "Invalid Number on Line: " << settingsFileLine << endl;
                     exit(0);
                 }
                 else {
-                    cout << "Invalid Number on Line: " << line+11 << endl;
+                    cout << "Invalid Number on Line: " << settingsFileLine << endl;
                     exit(0);
                 }
             }
 
-            //Make sure max bonds is an integer
-            if(isFloat && line % 10 == 4){
-                cout << "Max Bonds must be an integer (see line " << line+11 << ")" << endl; 
+            const int setting = line % SETTINGS_SCENE_BLOCK_LINE_COUNT;
+            if(isFloat && (setting == 4 || setting == 10 || setting == 11)){
+                cout << "This setting must be an integer (see line " << settingsFileLine << ")" << endl;
                 exit(0);
             }
 
-            //Edit settings
-            int setting = line % 10;
             switch(setting){
                 case 1:
                     globalViscSetting = stof(curr);
@@ -179,6 +412,24 @@ void loadSettingsFromFile(string fileName, int sceneNum){
                 break;
                 case 9:
                     gravity = stof(curr);
+                break;
+                case 10: {
+                    int fluidConstraints = stoi(curr);
+                    if(fluidConstraints != 0 && fluidConstraints != 1){
+                        cout << "Fluid Constraints must be 0 or 1 (see line " << settingsFileLine << ")" << endl;
+                        exit(0);
+                    }
+                    globalFluidConstraintsEnabled = fluidConstraints == 1;
+                }
+                break;
+                case 11: {
+                    int bondConstraints = stoi(curr);
+                    if(bondConstraints != 0 && bondConstraints != 1){
+                        cout << "Bond Constraints must be 0 or 1 (see line " << settingsFileLine << ")" << endl;
+                        exit(0);
+                    }
+                    globalBondConstraintsEnabled = bondConstraints == 1;
+                }
                 break;
             }
             line++;
@@ -297,6 +548,7 @@ class Particle {
         //Used for random movement
         float forwardAngle = 0.0f;
         bool backToNest = false;
+        bool carryingFood = false;
 
         //Used for erasing distance constraints after a certain number of frames (dispersal scenario)
         float timeToSeverBonds;
@@ -356,13 +608,42 @@ class Particle {
                     }
                 }
             }
-            //Open Arena (scene 7) constant-speed locomotion along heading
+            //Open Arena (scene 7) constant-speed locomotion with pheromone steering (Algorithm 1 & Eqs. 3-4)
             if(sceneNum == 7){
+                bool headingToNestEntrance = false;
+                float nestAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
                 //If labeled back-to-nest and within 2 cm of center, head directly toward nest entrance
                 if(backToNest){
                     float distToNestSq = pos.x * pos.x + pos.z * pos.z;
                     if(distToNestSq <= OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS && distToNestSq > 0.0001f){
-                        forwardAngle = atan2(-pos.z, -pos.x) * 180.0f / PI;
+                        forwardAngle = nestAngle;
+                        headingToNestEntrance = true;
+                    }
+                }
+                //Every tau = 0.4 s, apply the Perna et al. pheromone response and noise.
+                if(!headingToNestEntrance && openArenaTurnStep && pos.y <= r + 1.0f){
+                    float leftPher = 0.0f;
+                    float rightPher = 0.0f;
+                    openArenaPheromones.sense(pos.x, pos.z, forwardAngle, leftPher, rightPher);
+                    float totalPher = leftPher + rightPher;
+                    if(totalPher > 0.0f){
+                        std::normal_distribution<float> eps1Dist(0.0f, PHEROMONE_SIGMA1);
+                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
+                        float eps1 = eps1Dist(openArenaRng);
+                        float eps2 = eps2Dist(openArenaRng);
+                        float alphaDeg = PHEROMONE_TURN_GAIN * ((leftPher - rightPher + eps1) / totalPher) + eps2;
+                        forwardAngle -= alphaDeg; // positive alphaDeg = turn to the left in XZ plane
+                        if(carryingFood){
+                            forwardAngle += 0.5f * wrapAngleDeg(nestAngle - forwardAngle);
+                        }
+                    }
+                    else if(carryingFood){
+                        std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
+                        forwardAngle = nestAngle + eps2Dist(openArenaRng);
+                    }
+                    else {
+                        std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
+                        forwardAngle = uAngle(openArenaRng);
                     }
                 }
                 float speed = 120.0f; // 2 cm/s (1 cm = 60 simulator units)
@@ -687,16 +968,16 @@ class Particle {
                 activateFloorFriction = true;
                 onSurface = true;
 
-                if(!setForce){
+                // Keep floor contact and friction even when adhesive bonds are disabled.
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
 
-                    
                     wallBond = true;
-                    
-                    if(sceneNum != 2 && sceneNum != 6)
-                    objBond = true;
+                    if(sceneNum != 2 && sceneNum != 6){
+                        objBond = true;
+                    }
                 }
             }
             
@@ -704,7 +985,7 @@ class Particle {
                 pos.x += (X_MAX - (pos.x+r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -716,7 +997,7 @@ class Particle {
                 pos.x += (X_MIN - (pos.x-r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -727,7 +1008,7 @@ class Particle {
                 pos.z += (Z_MAX - (pos.z+r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -738,7 +1019,7 @@ class Particle {
                 pos.z += (Z_MIN - (pos.z-r));
                 activateFriction = true;
 
-                if(!setForce){
+                if(globalBondConstraintsEnabled && !setForce){
                     wallBondX = pos.x;
                     wallBondY = pos.y;
                     wallBondZ = pos.z;
@@ -797,41 +1078,47 @@ class Particle {
 
         }
         
-        //Find neighboring particles and calculate density lambda
-        void findNeighbors(int j, SpatialKey *keyTable, int *startingIndexTable, int tableSize, vector<Particle*> &particles, map<pair<int, int>, float> &restDistance){
-            neighbors.clear();
-            
-            
+        // The shared neighbor search supports independent fluid calculations and bond creation.
+        void findNeighbors(
+            int j,
+            SpatialKey *keyTable,
+            int *startingIndexTable,
+            int tableSize,
+            vector<Particle*> &particles,
+            map<pair<int, int>, float> &restDistance,
+            bool calculateFluidConstraints,
+            bool createBondConstraints
+        ){
+            if(calculateFluidConstraints){
+                neighbors.clear();
+                gradients.clear();
+                viscosityForce = {0, 0, 0};
+            }
+
             const double poly6h = neighborSearchDistance;
-            
             double pi = 0;
-            //Each gradient calculation is slightly different depending on whether or not its a neighbor
-            Vector localGradient = {0.0, 0.0, 0.0};
+            // Separate self and neighbor gradient terms for the PBD density multiplier.
             double localGradientMag = 0.0;
-
-
-            gradients.clear();
-            viscosityForce = {0, 0, 0};
-
             double gradMag = 0;
-            double polyConst = 315/(64*PI*pow(poly6h, 9));
-            double spikyConst = -45/(PI*pow(poly6h, 6));
-            double viscosityConst = 45/(PI*pow(poly6h, 6));
-            
-            
-            //Find how many adjacent spatial hash squares to check
+            double polyConst = 0;
+            double spikyConst = 0;
+            double viscosityConst = 0;
+            if(calculateFluidConstraints){
+                // SPH kernels for density, its gradient, and viscosity.
+                polyConst = 315/(64*PI*pow(poly6h, 9));
+                spikyConst = -45/(PI*pow(poly6h, 6));
+                viscosityConst = 45/(PI*pow(poly6h, 6));
+            }
+
+            // Search nearby hash cells; the exact radius check below filters their candidates.
             int viewerDepth = floor(neighborSearchDistance / BUCKET_WIDTH);
             int bX = floor(particles[j]->pos.x / BUCKET_WIDTH);
             int bY = floor(particles[j]->pos.y / BUCKET_WIDTH);
             int bZ = floor(particles[j]->pos.z / BUCKET_WIDTH);
-            
-            
-            
+
             for(int i = -viewerDepth; i <= viewerDepth; i++){
                 for(int k = -viewerDepth; k <= viewerDepth; k++){
                     for(int l = -viewerDepth; l <= viewerDepth; l++){
-
-                        //Search through range of neighbors after finding particle bucket
                         int bucket = hashCoords(bX+i, bY+k, bZ+l) % tableSize;
                         int startingIndex = startingIndexTable[bucket];
 
@@ -839,7 +1126,6 @@ class Particle {
                             int pIndex = keyTable[startingIndex].index;
                             
                             if(pIndex == j){
-                                
                                 startingIndex++;
                                 continue;
                             }
@@ -848,83 +1134,67 @@ class Particle {
                             const double pY = particles[pIndex]->pos.y;
                             const double pZ = particles[pIndex]->pos.z;
 
-                            if(pY-pos.y > 40){
+                            // This surface estimate is only used by the fluid model.
+                            if(calculateFluidConstraints && pY-pos.y > 40){
                                 onSurface = false;
                             }
 
-                            //Make sure neighbor particle is in range to be considered a neighbor
+                            // Hash buckets may contain non-neighbors, so check the true distance.
                             if(distance(pos.x, pos.y, pos.z, pX, pY, pZ) < neighborSearchDistance){
-                                
-                                neighbors.push_back(pIndex);
                                 double relX = pos.x - pX;
                                 double relY = pos.y - pY;
                                 double relZ = pos.z - pZ;
                                 double relMag = distance(0, 0, 0, relX, relY, relZ);
 
+                                // Avoid normalizing a zero-length direction in the fluid gradient.
                                 if(relX == 0 && relY == 0 && relZ == 0){
                                     startingIndex++;
                                     continue;
                                 }
 
-                                if(relMag < globalBondDistance && activeDistConstraints <= globalBondLimit && !severedBonds){
+                                // Register a rest-distance link only if both particles have bond capacity.
+                                if(createBondConstraints && relMag < globalBondDistance && activeDistConstraints <= globalBondLimit && !severedBonds){
                                     
                                     #pragma omp critical
                                     {
-                                        //Create distance constraint bonds if bond space avaliable
                                         if(particles[pIndex]->activeDistConstraints <= globalBondLimit && !particles[pIndex]->severedBonds){
                                             if(j < pIndex && restDistance.count(make_pair(j, pIndex)) == 0){
                                                 restDistance[make_pair(j, pIndex)] = globalBondDistance;
                                                 activeDistConstraints++;
                                                 particles[pIndex]->activeDistConstraints++;
-                                            
                                             }
                                             else if (restDistance.count(make_pair(pIndex, j)) == 0){
                                                 restDistance[make_pair(pIndex, j)] = globalBondDistance;
                                                 activeDistConstraints++;
                                                 particles[pIndex]->activeDistConstraints++;
-                                            
                                             }
                                         }
-                                        
                                     }
-                                    
                                 }
-                                
-                                
-                                if(relMag < poly6h){
-                                    
-                                    //Poly6
+
+                                if(calculateFluidConstraints){
+                                    // Keep this list aligned with gradients for the later position update.
+                                    neighbors.push_back(pIndex);
+                                }
+                                if(calculateFluidConstraints && relMag < poly6h){
+                                    // Poly6 estimates density; the spiky gradient supplies the PBD correction.
                                     double p6val = polyConst * pow((pow(poly6h, 2) - pow(relMag, 2)), 3);
                                     pi += p6val;
-                                    //Local implementation of spikygrad
                                     double factor = spikyConst * pow(poly6h-relMag, 2) / relMag;
-                                    
-                                    
-                                    //Compute gradient of neighbors
                                     relX/=relMag; 
                                     relY/=relMag;
                                     relZ/=relMag;
                                     
                                     Vector spikygradMag = {(relX*factor), (relY*factor), (relZ*factor)};
-
-                                    //k = i case for lambda calculation
                                     localGradientMag += factor*factor;
-                                    
-                                    //Gradient of neighbor 
                                     gradients.push_back({spikygradMag.x, spikygradMag.y, spikygradMag.z});
-
-                                    //Instead do the gradient sum here rather than later
-                                    //k = j case for lambda calculation
                                     gradMag += factor*factor;
-
-
-                                    //Everything below relates to viscosity force correction
                                     double viscosityFactor = viscosityConst * (poly6h - relMag);
+                                    // Viscosity separately damps relative neighbor velocity.
                                     Vector relVel = {(particles[pIndex]->vel.x - vel.x) / density, (particles[pIndex]->vel.y - vel.y) /density, (particles[pIndex]->vel.z - vel.z) /density};
                                     viscosityForce.x += relVel.x * viscosityFactor;
                                     viscosityForce.y += relVel.y * viscosityFactor;
                                     viscosityForce.z += relVel.z * viscosityFactor;
-                                    
                                 }
                             }
 
@@ -935,14 +1205,14 @@ class Particle {
                 }
 
             }
-            
-            
-            density = pi;
-            
+            if(!calculateFluidConstraints){
+                return;
+            }
 
+            // Convert the accumulated density and gradients into this particle's PBD multiplier.
+            density = pi;
             Ci = density/idealDensity - 1;
             
-            //Square k=i case
             gradMag += localGradientMag;
             gradMag/=idealDensity;
             
@@ -951,12 +1221,9 @@ class Particle {
                 return;
             }
 
-            //Now that a list of gradients for all particles are gathered we can solve for lambda
+            // Relaxation softens the density correction.
             const double e = 1;
-            //e is a relaxation parameter that softens the constraint
             double nlambda = -Ci / (gradMag + e);
-
-            
             lambda = nlambda;
 
             if(isnan(pos.x) || isnan(pos.y) || isnan(pos.z)){
@@ -966,7 +1233,7 @@ class Particle {
         
         }
         
-        //Position corrections from fluid constraints
+        // Apply the fluid density correction and its separate viscosity damping.
         void applyLambdaPositionUpdate(vector<Particle*> &particles){
 
             double updateX = 0;
@@ -978,6 +1245,7 @@ class Particle {
                 return;
             }
             
+            // Combine this particle's multiplier with each neighbor's along the kernel gradients.
             for(int i = 0; i < neighbors.size(); i++){
                 int index = neighbors[i];
                 Vector spikygradMag = gradients[i];
@@ -996,7 +1264,7 @@ class Particle {
             updateZ /= idealDensity;
             
 
-            //Apply position corrections according to density constraint and viscosity constraint
+            // Apply the capped density correction, then the capped viscosity displacement.
             pos.x += constrain(updateX, -20, 20);
             pos.y += constrain(updateY, -20, 20);
             pos.z += constrain(updateZ, -20, 20);
@@ -1383,8 +1651,8 @@ void ApplyMeshCollision(Mesh *mesh, Particle *particle, Vector3 meshPosition, bo
 
             
 
-            //Establish an adhesive bond
-            if(!particle->wallBond){
+            // The contact correction above is independent of this optional adhesive anchor.
+            if(globalBondConstraintsEnabled && !particle->wallBond){
                 particle->wallBondX = result.x;
                 particle->wallBondY = result.y;
                 particle->wallBondZ = result.z;
@@ -1606,7 +1874,17 @@ void initializeParticles(vector<Particle*> &particles, int numParts, int sceneNu
         openArenaRng.seed(openArenaSeed);
         openArenaAntsInNest = OPEN_ARENA_COLONY_SIZE;
         openArenaReturnedAnts = 0;
+        openArenaFoodDelivered = 0;
         openArenaStepCount = 0;
+        openArenaTurnStep = false;
+        openArenaPheromones.clear();
+        openArenaTrailDensity.clear();
+        if(OPEN_ARENA_FOOD_SOURCES_ENABLED){
+            initOpenArenaFoodSources();
+        }
+        else {
+            openArenaFoodSources.clear();
+        }
     }
 
     
@@ -2000,6 +2278,11 @@ int main(void){
     bool isRecording = false;
     int currentFrame = 0;
 
+    //Pheromone floor texture for Open Arena (scene 7)
+    Image pheromoneImg = GenImageColor(PHEROMONE_GRID_RES, PHEROMONE_GRID_RES, BLANK);
+    Texture2D pheromoneTex = LoadTextureFromImage(pheromoneImg);
+    UnloadImage(pheromoneImg);
+
 	
 	while(!WindowShouldClose()){
         //Record start time of frame
@@ -2021,11 +2304,6 @@ int main(void){
             }
         }
         
-        //Reset the buckets
-        for(int i = 0; i < tableSize; i++){
-            startingIndexTable[i] = -1;
-        }
-       
         //Adjust cursor size
         if(IsKeyPressed(49)){
             handRadius = 5;
@@ -2086,7 +2364,7 @@ int main(void){
         //Allow scene to be reset
         if(IsKeyPressed(KEY_FIVE)){
             testFmarker = 0;
-            initializeParticles(particles, numParts, currentScene, restDistance, transforms, false);
+            initializeParticles(particles, numParts, currentScene, restDistance, transforms, true);
             if(currentScene == 4){
                 coinPos.x = 375;
                 coinPos.y = 1330;
@@ -2106,36 +2384,26 @@ int main(void){
                 cout << "Gap " << i << ": " << holeCounts[i] << "\n";
             }
         }
-
-        //Open Arena (scene 7): colony entry from nest every 0.1 s (10 steps)
-        if(currentScene == 7){
-            if(openArenaStepCount % 10 == 0){
-                std::uniform_real_distribution<double> u01(0.0, 1.0);
-                std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
-                std::uniform_real_distribution<float> uSpawnRadius(0.0f, 20.0f);
-
-                int waitingInNest = openArenaAntsInNest;
-                for(int i = 0; i < waitingInNest; i++){
-                    if(u01(openArenaRng) < OPEN_ARENA_ENTRY_PROB_PER_01S){
-                        openArenaAntsInNest--;
-                        float spawnAngle = uAngle(openArenaRng) * PI / 180.0f;
-                        float spawnR = uSpawnRadius(openArenaRng);
-                        Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
-                        p->forwardAngle = uAngle(openArenaRng);
-                        p->severedBonds = true;
-                        p->activateRandomMovement = true;
-                        particles.push_back(p);
-                        transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
-                    }
-                }
-
-                for(int i = 0; i < (int)particles.size(); i++){
-                    if(!particles[i]->backToNest && u01(openArenaRng) < OPEN_ARENA_RETURN_RATE_PER_01S){
-                        particles[i]->backToNest = true;
-                    }
-                }
+        if(currentScene == 7 && IsKeyPressed(KEY_P)){
+            openArenaEvaporationEnabled = !openArenaEvaporationEnabled;
+        }
+        if(currentScene == 7 && IsKeyPressed(KEY_UP)){
+            if(openArenaSpeedMultiplier < 4){
+                openArenaSpeedMultiplier *= 2;
             }
-            openArenaStepCount++;
+        }
+        if(currentScene == 7 && IsKeyPressed(KEY_DOWN)){
+            if(openArenaSpeedMultiplier > 1){
+                openArenaSpeedMultiplier /= 2;
+            }
+        }
+        if(currentScene == 7 && IsKeyPressed(KEY_T)){
+            openArenaShowTrailDensity = !openArenaShowTrailDensity;
+            openArenaPheromones.textureDirty = true;
+            openArenaTrailDensity.textureDirty = true;
+        }
+        if(currentScene == 7 && IsKeyPressed(KEY_C)){
+            openArenaAntContactsEnabled = !openArenaAntContactsEnabled;
         }
 
         //Scene 2 - particles pour in over time instead of spawning instantly
@@ -2290,6 +2558,24 @@ int main(void){
 
             //Environment boundaries
             if(currentScene == 7){
+                if(openArenaShowTrailDensity){
+                    if(openArenaTrailDensity.textureDirty && (openArenaStepCount % 5 == 1)){
+                        openArenaTrailDensity.syncTexture(pheromoneTex);
+                    }
+                } else if(openArenaPheromones.textureDirty && (openArenaStepCount % 5 == 1)){
+                    openArenaPheromones.syncTexture(pheromoneTex);
+                }
+                drawPheromoneFloor(pheromoneTex, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE);
+                for(int i = 0; i < (int)openArenaFoodSources.size(); i++){
+                    const FoodSource &fs = openArenaFoodSources[i];
+                    float ratio = (fs.initialFood > 0) ? ((float)fs.foodRemaining / (float)fs.initialFood) : 0.0f;
+                    float rRender = fs.radius * GLOBAL_RENDER_SCALE;
+                    float hRender = (fs.foodRemaining > 0) ? (0.04f + 0.16f * ratio) : 0.02f;
+                    Color fillCol = (fs.foodRemaining > 0) ? Color{40, 175, 70, 210} : Color{130, 130, 130, 160};
+                    Color ringCol = (fs.foodRemaining > 0) ? DARKGREEN : GRAY;
+                    DrawCylinder({fs.x * GLOBAL_RENDER_SCALE, 0.01f, fs.z * GLOBAL_RENDER_SCALE}, rRender, rRender, hRender, 24, fillCol);
+                    DrawCircle3D({fs.x * GLOBAL_RENDER_SCALE, 0.02f, fs.z * GLOBAL_RENDER_SCALE}, rRender, {1.0f, 0.0f, 0.0f}, 90.0f, ringCol);
+                }
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, BLACK);
                 DrawCircle3D({0.0f, 0.02f, 0.0f}, OPEN_ARENA_NEST_RADIUS * GLOBAL_RENDER_SCALE, {1.0f, 0.0f, 0.0f}, 90.0f, RED);
             }
@@ -2321,6 +2607,45 @@ int main(void){
                 DrawMesh(towerMesh, defaultMat2, MatrixTranslate(towerPos.x, towerPos.y, towerPos.z));
             }
         
+        const int simulationSubsteps = (currentScene == 7) ? openArenaSpeedMultiplier : 1;
+        for(int simulationSubstep = 0; simulationSubstep < simulationSubsteps; simulationSubstep++){
+            for(int i = 0; i < tableSize; i++){
+                startingIndexTable[i] = -1;
+            }
+
+            //Open Arena scheduling uses simulated time and remains unchanged at higher playback speeds.
+            if(currentScene == 7){
+                const int turnIntervalSteps = std::max(1, (int)round(PHEROMONE_TURN_INTERVAL / timestep));
+                const int entryIntervalSteps = std::max(1, (int)round(0.1f / timestep));
+                openArenaTurnStep = (openArenaStepCount % turnIntervalSteps == 0);
+                if(openArenaStepCount % entryIntervalSteps == 0){
+                    std::uniform_real_distribution<double> u01(0.0, 1.0);
+                    std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
+                    std::uniform_real_distribution<float> uSpawnRadius(0.0f, 20.0f);
+
+                    int waitingInNest = openArenaAntsInNest;
+                    for(int i = 0; i < waitingInNest; i++){
+                        if(u01(openArenaRng) < OPEN_ARENA_ENTRY_PROB_PER_01S){
+                            openArenaAntsInNest--;
+                            float spawnAngle = uAngle(openArenaRng) * PI / 180.0f;
+                            float spawnR = uSpawnRadius(openArenaRng);
+                            Particle *p = new Particle(cos(spawnAngle) * spawnR, RADIUS / 2.0f, sin(spawnAngle) * spawnR, RADIUS, true, 1, 7);
+                            p->forwardAngle = spawnAngle * 180.0f / PI;
+                            p->severedBonds = true;
+                            particles.push_back(p);
+                            transforms[particles.size() - 1] = MatrixTranslate(p->pos.x * GLOBAL_RENDER_SCALE, p->pos.y * GLOBAL_RENDER_SCALE, p->pos.z * GLOBAL_RENDER_SCALE);
+                        }
+                    }
+
+                    for(int i = 0; i < (int)particles.size(); i++){
+                        if(!particles[i]->backToNest && u01(openArenaRng) < OPEN_ARENA_RETURN_RATE_PER_01S){
+                            particles[i]->backToNest = true;
+                        }
+                    }
+                }
+                openArenaStepCount++;
+            }
+
         //Move coin in coin drop scene
         if(currentScene == 4){
             oCoinPos = coinPos;
@@ -2366,8 +2691,14 @@ int main(void){
         std::chrono::duration<double, std::milli> elapsed = end - start;
         
         if(startBenchmark){
-            benchmark_apply_forces_predict_pos.push_back(elapsed.count());
-            benchmark_total.push_back(elapsed.count());
+            if(simulationSubstep == 0){
+                benchmark_apply_forces_predict_pos.push_back(elapsed.count());
+                benchmark_total.push_back(elapsed.count());
+            }
+            else {
+                benchmark_apply_forces_predict_pos.back() += elapsed.count();
+                benchmark_total.back() += elapsed.count();
+            }
         }
 
         /*
@@ -2389,12 +2720,14 @@ int main(void){
             }
         }
         start = std::chrono::high_resolution_clock::now();
-        //Find adjacent particles
+        // Build neighbor data only when fluid calculations or bond creation need it.
         #pragma omp parallel for
         for(int i = 0; i < particles.size(); i++){
-            if(particles[i]->isWater){
-                particles[i]->findNeighbors(i, keyTable, startingIndexTable, tableSize, particles, restDistance);
-                
+            if((globalFluidConstraintsEnabled || globalBondConstraintsEnabled) && particles[i]->isWater){
+                particles[i]->findNeighbors(
+                    i, keyTable, startingIndexTable, tableSize, particles, restDistance,
+                    globalFluidConstraintsEnabled, globalBondConstraintsEnabled
+                );
             }
         }
         
@@ -2402,8 +2735,13 @@ int main(void){
         elapsed = end - start;
         
         if(startBenchmark){
-            benchmark_find_neighbors.push_back(elapsed.count());
-            benchmark_total[benchmark_total.size() - 1] += elapsed.count();
+            if(simulationSubstep == 0){
+                benchmark_find_neighbors.push_back(elapsed.count());
+            }
+            else {
+                benchmark_find_neighbors.back() += elapsed.count();
+            }
+            benchmark_total.back() += elapsed.count();
         }
         
         int iter = 0;
@@ -2413,8 +2751,8 @@ int main(void){
 
             #pragma omp parallel for
             for(int i = 0; i < particles.size(); i++){
-            //Calc lambda
-                if(particles[i]->isWater){
+            //Apply fluid constraints when enabled in settings.txt.
+                if(globalFluidConstraintsEnabled && particles[i]->isWater){
                     particles[i]->applyLambdaPositionUpdate(particles);
                 }
             }
@@ -2423,7 +2761,7 @@ int main(void){
             elapsed = end - start;
             
             if(startBenchmark){
-                if(iter == 0){
+                if(iter == 0 && simulationSubstep == 0){
                     benchmark_apply_lambda.push_back(elapsed.count());
                 }
                 else {
@@ -2433,14 +2771,16 @@ int main(void){
             }
 
             start = std::chrono::high_resolution_clock::now();
-            //Dist constraints / Adhesive bonds
-            resolveDistanceConstraints(particles, particles.size(), restDistance, distanceConstraintBalance, distanceConstraintIntensity);
+            // Resolve wall and particle bonds only when enabled in settings.txt.
+            if(globalBondConstraintsEnabled){
+                resolveDistanceConstraints(particles, particles.size(), restDistance, distanceConstraintBalance, distanceConstraintIntensity);
+            }
         
             end = std::chrono::high_resolution_clock::now();
             elapsed = end - start;
             
             if(startBenchmark){
-                if(iter == 0){
+                if(iter == 0 && simulationSubstep == 0){
                     benchmark_resolve_dist.push_back(elapsed.count());
                 }
                 else {
@@ -2451,9 +2791,10 @@ int main(void){
             start = std::chrono::high_resolution_clock::now();
             //#pragma omp parallel for
             for(int i = 0; i < particles.size(); i++){
-                
-                particles[i]->unboundedPerformCollisions(i, keyTable, startingIndexTable, tableSize, particles);
-                if(currentScene != 4){
+                if(currentScene != 7 || openArenaAntContactsEnabled){
+                    particles[i]->unboundedPerformCollisions(i, keyTable, startingIndexTable, tableSize, particles);
+                }
+                if(currentScene != 4 && currentScene != 7){
                     particles[i]->ballCollisions(cursorX, cursorY, cursorZ, handRadius);
                 }
                 
@@ -2466,7 +2807,7 @@ int main(void){
             elapsed = end - start;
             
             if(startBenchmark){
-                if(iter == 0){
+                if(iter == 0 && simulationSubstep == 0){
                     benchmark_wall_self.push_back(elapsed.count());
                 }
                 else {
@@ -2537,7 +2878,12 @@ int main(void){
         elapsed = end - start;
         
         if(startBenchmark){
-            benchmark_mesh.push_back(elapsed.count());
+            if(simulationSubstep == 0){
+                benchmark_mesh.push_back(elapsed.count());
+            }
+            else {
+                benchmark_mesh.back() += elapsed.count();
+            }
             benchmark_total[benchmark_total.size() - 1] += elapsed.count();
         }
 
@@ -2649,29 +2995,86 @@ int main(void){
         elapsed = end - start;
         
         if(startBenchmark){
-            benchmark_velocities.push_back(elapsed.count());
+            if(simulationSubstep == 0){
+                benchmark_velocities.push_back(elapsed.count());
+            }
+            else {
+                benchmark_velocities.back() += elapsed.count();
+            }
             benchmark_total[benchmark_total.size() - 1] += elapsed.count();
         }
 
-        //Open Arena (scene 7): remove ants that reached the nest center after being labeled backToNest
+        //Open Arena (scene 7): Perna baseline return labels and pheromone deposition
         if(currentScene == 7){
-            float nestReturnCaptureRadiusSq = (2.0f * RADIUS) * (2.0f * RADIUS);
+            const float nestReturnCaptureRadiusSq = OPEN_ARENA_NEST_RADIUS * OPEN_ARENA_NEST_RADIUS;
             for(int i = (int)particles.size() - 1; i >= 0; i--){
                 if(particles[i]->backToNest){
                     float distSq = particles[i]->pos.x * particles[i]->pos.x + particles[i]->pos.z * particles[i]->pos.z;
                     if(distSq <= nestReturnCaptureRadiusSq){
+                        bool hadFood = particles[i]->carryingFood;
                         delete particles[i];
                         particles[i] = particles.back();
                         particles.pop_back();
                         transforms[i] = transforms[particles.size()];
                         openArenaReturnedAnts++;
+                        openArenaAntsInNest++;
+                        if(hadFood){
+                            openArenaFoodDelivered++;
+                        }
                     }
                 }
+            }
+
+            //Food source discovery: exploring ants on the floor pick up food and switch to nest recruitment
+            for(int i = 0; OPEN_ARENA_FOOD_SOURCES_ENABLED && i < (int)particles.size(); i++){
+                if(!particles[i]->carryingFood && particles[i]->pos.y <= particles[i]->r + 1.0f){
+                    for(int f = 0; f < (int)openArenaFoodSources.size(); f++){
+                        FoodSource &fs = openArenaFoodSources[f];
+                        if(fs.foodRemaining <= 0){
+                            continue;
+                        }
+                        float dx = particles[i]->pos.x - fs.x;
+                        float dz = particles[i]->pos.z - fs.z;
+                        if(dx * dx + dz * dz <= fs.radius * fs.radius){
+                            particles[i]->carryingFood = true;
+                            particles[i]->backToNest = true;
+                            particles[i]->forwardAngle = atan2(-particles[i]->pos.z, -particles[i]->pos.x) * 180.0f / PI;
+                            fs.foodRemaining--;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            //Perna et al.: every ant on the substrate deposits the same amount; the field does not diffuse.
+            for(int i = 0; i < (int)particles.size(); i++){
+                if(particles[i]->pos.y <= particles[i]->r + 1.0f){
+                    openArenaPheromones.deposit(particles[i]->pos.x, particles[i]->pos.z, PHEROMONE_DEPOSITION_RATE * timestep);
+                }
+            }
+            if(openArenaEvaporationEnabled){
+                openArenaPheromones.evaporate(timestep, PHEROMONE_HALF_LIFE_SEC);
+            }
+
+            const int trailSampleIntervalSteps = std::max(1, (int)round(1.0f / timestep));
+            if(openArenaStepCount % trailSampleIntervalSteps == 0){
+                std::vector<int> occupiedCells;
+                occupiedCells.reserve(particles.size());
+                for(int i = 0; i < (int)particles.size(); i++){
+                    if(particles[i]->pos.y <= particles[i]->r + 1.0f){
+                        int gx = 0;
+                        int gz = 0;
+                        if(openArenaPheromones.worldToCell(particles[i]->pos.x, particles[i]->pos.z, gx, gz)){
+                            occupiedCells.push_back(gz * PHEROMONE_GRID_RES + gx);
+                        }
+                    }
+                }
+                openArenaTrailDensity.recordSnapshot(occupiedCells);
             }
         }
 
         //Recording frame data
-        if(isRecording){
+        if(isRecording && simulationSubstep == simulationSubsteps - 1){
             if(currentFrame < FRAME_DATA_LIMIT){
                 if(currentScene == 7){
                     writeFrameToFile("frames.txt", particles, particles.size());
@@ -2698,14 +3101,20 @@ int main(void){
 
             }
         }
+        }
 
         EndMode3D();
         
 		//Directions/Information Text
 		DrawFPS(10, 20);
-        DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
+		if(currentScene == 7){
+		    DrawText("UP/DOWN: simulation speed (1x/2x/4x)\nT: trail density / pheromone view\nC: toggle ant contacts\nP: toggle 30-min evaporation\n5: reset | 6/7: record/stop\nIJKLOU: resize environment", 10, 380, 18, DARKGREEN);
+		} else {
+		    DrawText("IJKLOU to adjust environment size\n4 to Cycle Through Scenes\n5 to reset simulation\n6 to START recording\n7 to STOP recording\n8/9 to START/STOP recording FPS data\n\nRecordings saved to \"frames.txt\" + \"mesh.txt\"", 10, 380, 20, DARKGREEN);
+		}
         if(currentScene == 7){
-            DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d (t = %.1fs)", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaStepCount * timestep), 10, 60, 20, DARKGREEN);
+		    DrawText(TextFormat("In Arena: %d | In Nest: %d | Returned: %d | Food: %d | t = %.1f min | speed: %dx | contacts: %s", (int)particles.size(), openArenaAntsInNest, openArenaReturnedAnts, openArenaFoodDelivered, openArenaStepCount * timestep / 60.0f, openArenaSpeedMultiplier, openArenaAntContactsEnabled ? "ON" : "OFF"), 10, 60, 18, DARKGREEN);
+		    DrawText(TextFormat("%s | evaporation: %s", openArenaShowTrailDensity ? "Trail occupancy (rolling 5-min window)" : "Pheromone concentration", openArenaEvaporationEnabled ? "30-min half-life" : "OFF"), 10, 82, 18, DARKGREEN);
         }
         else {
             DrawText(TextFormat("Total Particles: %d", numParts), 10, 60, 20, DARKGREEN);
@@ -2790,6 +3199,7 @@ int main(void){
 	}
 	
     //Clear Objects
+    UnloadTexture(pheromoneTex);
     free(transforms);
     free(adhesionTransforms);
     for(int i = 0; i < particles.size(); i++){
