@@ -43,7 +43,7 @@ Results will be evaluated using ant turning angles, trail formation over time, t
 - Review relevant literature on pheromone-based behavior and trail formation.
 - Finalize the implementation approach and experimental plan.
 
-[Second Report – 11/12/2026](https://github.com/OilhanMercul/CollectiveBehavior-AntSimulation/milestone/2)
+[Second Report – 11/12/2026](reports/report_2/Pheromone_Driven_Trail_Formation_in_a_Physics_Based_3D_Ant_Simulator__Literature_Review_and_Implementation_Strategy%201.pdf)
 - Implement a pheromone field with deposition and evaporation.
 - Integrate the pheromone-based steering behavior.
 - Demonstrate initial trail formation in an open arena.
