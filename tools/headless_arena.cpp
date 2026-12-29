@@ -353,8 +353,12 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        // velocity update: only the vertical component survives the next planner call
-        for (auto &a : ants) a.vy = std::max(-1000.0f, std::min(1000.0f, (a.y - a.oy) / timestep * 0.999f));
+        // Retain geometric contact corrections, but do not turn upward depenetration
+        // into a ballistic rebound in this arena, which has no upward locomotion.
+        for (auto &a : ants) {
+            a.vy = std::max(-1000.0f, std::min(1000.0f, (a.y - a.oy) / timestep * 0.999f));
+            if (a.vy > 0.0f) a.vy = 0.0f;
+        }
 
         // ---------- returns ----------
         for (int i = (int)ants.size() - 1; i >= 0; i--) {

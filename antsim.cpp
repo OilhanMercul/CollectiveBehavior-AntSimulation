@@ -2911,8 +2911,15 @@ int main(void){
                 particles[i]->particleFriction = false;
             }
 
+            // Scene 7 has no upward locomotion: treat positive post-PBD vertical velocity
+            // as zero-restitution contact response, without undoing the corrected position.
+            float verticalVelocity = constrain(rY/timestep*(0.999 - drag), -cRange, cRange);
+            if(currentScene == 7 && verticalVelocity > 0.0f){
+                verticalVelocity = 0.0f;
+            }
+
             //Set particle velocities
-            particles[i]->setVel(constrain(rX/timestep*(0.999 - drag), -cRange, cRange), constrain(rY/timestep*(0.999 - drag), -cRange, cRange), constrain(rZ/timestep*(0.999 - drag), -cRange, cRange));
+            particles[i]->setVel(constrain(rX/timestep*(0.999 - drag), -cRange, cRange), verticalVelocity, constrain(rZ/timestep*(0.999 - drag), -cRange, cRange));
             
             //Record matrix data for particles (for instanced rendering)
             transforms[i] = MatrixTranslate((particles[i]->pos.x)*GLOBAL_RENDER_SCALE, (particles[i]->pos.y)*GLOBAL_RENDER_SCALE, (particles[i]->pos.z)*GLOBAL_RENDER_SCALE);

@@ -195,6 +195,8 @@ Each scene has its own physics parameters defined in `settings.txt`.
 
 Scene 7 uses a 1 mm floor grid, uniform pheromone deposition, and no spatial diffusion. The default trail view counts ants in a rolling window of 300 snapshots, sampled once per simulated second, like the five-minute image windows in Perna et al.; press `T` to view pheromone concentration instead. `UP`/`DOWN` run 1, 2, or 4 fixed simulation steps per rendered frame, preserving the physics timestep. Ant-ant contacts remain enabled for the Perna-based comparison; press `C` to toggle them for sensitivity runs. In `settings.txt`, `Fluid Constraints` controls density/viscosity calculations and `Bond Constraints` controls creation and resolution of particle and wall bonds. Both are `0` for scene 7 by default; contact collisions are independent and remain enabled. Press `P` to compare runs with no evaporation and a 30-minute half-life.
 
+Scene 7 uses zero vertical restitution: upward velocity reconstructed from PBD contact corrections is discarded, while the corrected positions are retained. This prevents geometric depenetration from creating a ballistic upward launch; it does not disable vertical contact resolution or gravity.
+
 ---
 
 ## Adjusting Parameters
