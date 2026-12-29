@@ -2604,7 +2604,7 @@ int main(void){
                 if(openArenaStepCount % entryIntervalSteps == 0){
                     std::uniform_real_distribution<double> u01(0.0, 1.0);
                     std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
-                    std::uniform_real_distribution<float> uSpawnRadius(0.0f, 20.0f);
+                    std::uniform_real_distribution<float> uSpawnRadius(0.0f, OPEN_ARENA_NEST_RADIUS); // 2 cm nest disk (120 units) to reduce spawn overlap
 
                     int waitingInNest = openArenaAntsInNest;
                     for(int i = 0; i < waitingInNest; i++){
