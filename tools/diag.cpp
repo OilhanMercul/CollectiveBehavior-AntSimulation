@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
     // ---- outputs ----
     FILE *fOcc = fopen((out + "_occ.csv").c_str(), "w");
     fprintf(fOcc, "t_s,in_arena,near_border,in_nest,returned,pher_total,deposited_total\n");
-    FILE *fTurn = fopen((out + "_turns.bin").c_str(), "wb");  // float: t, alpha_meas, Lm, Rm, alpha_model_input(L+R model), dist_border
+    FILE *fTurn = fopen((out + "_turns.bin").c_str(), "wb");  // float: t, alpha_meas, Lm, Rm, dist_border
     FILE *fSense = fopen((out + "_sense.csv").c_str(), "w");   // per minute: turn events, zero, <50, mean L+R
     fprintf(fSense, "minute,turn_events,zero_LR,LR_below_50,LR_below_500,median_LR\n");
     // Trail images: 300 snapshots 1 s apart, 2 mm bins (500x500)
