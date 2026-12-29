@@ -4,8 +4,9 @@
 // friction) is copied from antsim.cpp; rendering, other scenes and unused constraints
 // (density/viscosity and bonds are disabled in scene 7) are left out.
 //
-// Usage: headless_arena SEED CONTACTS(0/1) EVAP(0/1) VARIANT(0=Eq.10 of Perna, 1=T0 variant) MINUTES OUTPREFIX
+// Usage: headless_arena SEED CONTACTS EVAP VARIANT MINUTES OUTPREFIX [GAIN_A [P_ENTRY [SIGMA1 [SIGMA2]]]]
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,14 +109,42 @@ struct Ant {
 
 static float wrapDeg(float a) { while (a > 180.f) a -= 360.f; while (a < -180.f) a += 360.f; return a; }
 
+static bool parseFiniteFloat(const char *text, float &value) {
+    char *end = nullptr;
+    errno = 0;
+    const float parsed = std::strtof(text, &end);
+    if (errno == ERANGE || end == text || *end != '\0' || !std::isfinite(parsed)) return false;
+    value = parsed;
+    return true;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 7) { fprintf(stderr, "usage\n"); return 1; }
+    if (argc < 7 || argc > 11) {
+        fprintf(stderr, "usage: headless_arena SEED CONTACTS EVAP VARIANT MINUTES OUTPREFIX [GAIN_A [P_ENTRY [SIGMA1 [SIGMA2]]]]\n");
+        return 1;
+    }
     const int seed = atoi(argv[1]);
     const bool contacts = atoi(argv[2]) != 0;
     const bool evap = atoi(argv[3]) != 0;
     const int variant = atoi(argv[4]);
     const double minutes = atof(argv[5]);
     const std::string out = argv[6];
+    float gainA = PHEROMONE_TURN_GAIN;
+    float pEntry = OPEN_ARENA_ENTRY_PROB_PER_01S;
+    float sigma1 = PHEROMONE_SIGMA1;
+    float sigma2 = PHEROMONE_SIGMA2;
+    const char *parameterNames[] = {"GAIN_A", "P_ENTRY", "SIGMA1", "SIGMA2"};
+    float *parameters[] = {&gainA, &pEntry, &sigma1, &sigma2};
+    for (int i = 0; i < 4 && i + 7 < argc; i++) {
+        if (!parseFiniteFloat(argv[i + 7], *parameters[i])) {
+            fprintf(stderr, "invalid %s: %s\n", parameterNames[i], argv[i + 7]);
+            return 2;
+        }
+    }
+    if (gainA < 0.0f || pEntry < 0.0f || pEntry > 1.0f || sigma1 < 0.0f || sigma2 < 0.0f) {
+        fprintf(stderr, "GAIN_A, SIGMA1 and SIGMA2 must be non-negative; P_ENTRY must be in [0, 1]\n");
+        return 2;
+    }
     const long totalSteps = (long)llround(minutes * 60.0 / timestep);
 
     std::mt19937 rng(seed);
@@ -127,7 +156,7 @@ int main(int argc, char **argv) {
 
     // ---- outputs ----
     FILE *fOcc = fopen((out + "_occ.csv").c_str(), "w");
-    fprintf(fOcc, "t_s,in_arena,near_border,in_nest,returned,pher_total,deposited_total\n");
+    fprintf(fOcc, "t_s,in_arena,near_border,in_nest,returned,pher_total,deposited_total,gain_A_deg,p_entry_per_0.1s,sigma1,sigma2_deg\n");
     FILE *fTurn = fopen((out + "_turns.bin").c_str(), "wb");  // float: t, alpha_meas, Lm, Rm, dist_border
     FILE *fSense = fopen((out + "_sense.csv").c_str(), "w");   // per minute: turn events, zero, <50, mean L+R
     fprintf(fSense, "minute,turn_events,zero_LR,LR_below_50,LR_below_500,median_LR\n");
@@ -154,8 +183,8 @@ int main(int argc, char **argv) {
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     std::uniform_real_distribution<float> uAngle(0.0f, 360.0f);
     std::uniform_real_distribution<float> uSpawnRadius(0.0f, OPEN_ARENA_NEST_RADIUS); // 2 cm nest disk (120 units) to reduce spawn overlap
-    std::normal_distribution<float> eps1Dist(0.0f, PHEROMONE_SIGMA1);
-    std::normal_distribution<float> eps2Dist(0.0f, PHEROMONE_SIGMA2);
+    std::normal_distribution<float> eps1Dist(0.0f, sigma1 > 0.0f ? sigma1 : 1.0f);
+    std::normal_distribution<float> eps2Dist(0.0f, sigma2 > 0.0f ? sigma2 : 1.0f);
 
     const int turnIntervalSteps = (int)lround(PHEROMONE_TURN_INTERVAL / timestep);  // 40
     const int entryIntervalSteps = (int)lround(0.1f / timestep);                    // 10
@@ -201,7 +230,9 @@ int main(int argc, char **argv) {
             int nb = 0;
             for (auto &a : ants) if (OPEN_ARENA_RADIUS - sqrtf(a.x * a.x + a.z * a.z) < 150.0f) nb++;
             double pt = 0; for (float c : grid.cells) pt += c;
-            fprintf(fOcc, "%.0f,%d,%d,%d,%d,%.4f,%.4f\n", tNow, (int)ants.size(), nb, inNest, returned, pt, totalDeposited);
+            fprintf(fOcc, "%.0f,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.8g,%.4f,%.4f\n",
+                    tNow, (int)ants.size(), nb, inNest, returned, pt, totalDeposited,
+                    gainA, pEntry, sigma1, sigma2);
             for (int w = 0; w < nWin; w++) {
                 if (tNow >= winStart[w] * 60 && tNow < winStart[w] * 60 + 300) {
                     for (auto &a : ants) {
@@ -223,7 +254,7 @@ int main(int argc, char **argv) {
         if (step % entryIntervalSteps == 0) {
             int waiting = inNest;
             for (int i = 0; i < waiting; i++) {
-                if (u01(rng) < OPEN_ARENA_ENTRY_PROB_PER_01S) {
+                if (u01(rng) < pEntry) {
                     inNest--;
                     float spawnAngle = uAngle(rng) * PI_F / 180.0f;
                     float spawnR = uSpawnRadius(rng);
@@ -258,15 +289,16 @@ int main(int argc, char **argv) {
                 if (tot < 500) tB500++;
                 if (variant == 0) {
                     if (tot > 0.0f) {
-                        float e1 = eps1Dist(rng), e2 = eps2Dist(rng);
-                        float alphaDeg = PHEROMONE_TURN_GAIN * ((L - R + e1) / tot) + e2;
+                        float e1 = sigma1 > 0.0f ? eps1Dist(rng) : 0.0f;
+                        float e2 = sigma2 > 0.0f ? eps2Dist(rng) : 0.0f;
+                        float alphaDeg = gainA * ((L - R + e1) / tot) + e2;
                         a.forwardAngle -= alphaDeg;
                     } else {
                         a.forwardAngle = uAngle(rng);
                     }
                 } else {
-                    float e2 = eps2Dist(rng);
-                    float alphaDeg = PHEROMONE_TURN_GAIN * ((L - R) / (tot + T0_VARIANT)) + e2;
+                    float e2 = sigma2 > 0.0f ? eps2Dist(rng) : 0.0f;
+                    float alphaDeg = gainA * ((L - R) / (tot + T0_VARIANT)) + e2;
                     a.forwardAngle -= alphaDeg;
                 }
             }
